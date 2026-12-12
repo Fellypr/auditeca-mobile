@@ -1,56 +1,62 @@
-# Welcome to your Expo app 👋
+# Auditeca Mobile
 
-This is an [Expo](https://expo.dev) project created with [`create-expo-app`](https://www.npmjs.com/package/create-expo-app).
+Aplicativo mobile do **Auditeca — Audiolivros Sincronizados** desenvolvido com **React Native**, **Expo SDK 58**, **Expo Router** e **TypeScript**.
 
-## Get started
+## Recursos Principais
 
-1. Install dependencies
+- **Autenticação & Sincronização:** Login e cadastro integrados ao backend Auditeca (`better-auth`) com sessão segura via `expo-secure-store` e opção de modo demonstração offline.
+- **Biblioteca & Estante:** Card Hero com cor de destaque do livro, carrossel horizontal, busca, filtros (`Todos`, `Em andamento`, `Concluídos`), visualização Lista/Grade e exclusão com confirmação.
+- **Leitor Sincronizado (Texto Corrido & Folha Real PDF):** Destaque palavra a palavra via busca binária `O(log N)`, áudio em segundo plano (`expo-audio`), toque em qualquer palavra para buscar no áudio, temas (`Âmbar Sepia`, `Papel Claro`, `Dark Velvet`), Modo Foco, índice de capítulos e marca-texto com 5 categorias semânticas.
+- **Ingestão de Livros & Atividades:** Geração de audiobooks via IA (Edge-TTS na VPS), upload manual (Áudio + JSON + PDF) e Central de Tarefas com acompanhamento em tempo real.
 
-   ```bash
+---
+
+## Executar Localmente
+
+1. Instale as dependências:
+   ```powershell
    npm install
    ```
-
-2. Start the app
-
-   ```bash
+2. Configure as variáveis de ambiente copiando `.env.example` para `.env`:
+   ```powershell
+   Copy-Item .env.example .env
+   ```
+   - `EXPO_PUBLIC_API_URL`: URL do backend Next.js (`https://3-d-synchronized-audiobook-reader.vercel.app`)
+   - `EXPO_PUBLIC_AUDIOBOOK_API_URL`: URL da VPS Edge-TTS (`https://auditeca-api.duckdns.org`)
+3. Inicie o servidor Expo:
+   ```powershell
    npx expo start
    ```
+   - Web (com proxy same-origin em `src/app/api/[...path]+api.ts` para evitar CORS): `npm run web`
+   - Android: `npm run android`
+   - iOS: `npm run ios`
 
-In the output, you'll find options to open the app in a
+---
 
-- [development build](https://docs.expo.dev/develop/development-builds/introduction/)
-- [Android emulator](https://docs.expo.dev/workflow/android-studio-emulator/)
-- [iOS simulator](https://docs.expo.dev/workflow/ios-simulator/)
-- [Expo Go](https://expo.dev/go), a limited sandbox for trying out app development with Expo
+## Build Android (`.apk`) via EAS Build
 
-You can start developing by editing the files inside the **src/app** directory. This project uses [file-based routing](https://docs.expo.dev/router/introduction).
+O arquivo `eas.json` já está configurado com perfis `development`, `preview` (`.apk` instalável diretamente no Android) e `production`:
 
-## Get a fresh project
-
-When you're ready, run:
-
-```bash
-npm run reset-project
+```powershell
+npx eas-cli login
+npx eas-cli build -p android --profile preview
 ```
 
-This command will move the starter code to the **example** directory and create a blank **src/app** directory where you can start developing.
+---
 
-### Other setup steps
+## Build iOS Gratuito (`.ipa` Unsigned para SideStore)
 
-- To set up ESLint for linting, run `npx expo lint`, or follow our guide on ["Using ESLint and Prettier"](https://docs.expo.dev/guides/using-eslint/)
-- If you'd like to set up unit testing, follow our guide on ["Unit Testing with Jest"](https://docs.expo.dev/develop/unit-testing/)
-- Learn more about the TypeScript setup in this template in our guide on ["Using TypeScript"](https://docs.expo.dev/guides/typescript/)
+É possível gerar um arquivo `.ipa` compilado para iPhone físico (`iphoneos` / `arm64`) gratuitamente via **GitHub Actions (`macos-15`)** sem precisar de Mac nem de conta Apple Developer paga, para assinatura e instalação no iPhone via **SideStore**.
 
-## Learn more
+- Workflow: [`.github/workflows/ios-unsigned-ipa.yml`](.github/workflows/ios-unsigned-ipa.yml)
+- Script de validação: [`scripts/verify-ios-ipa.sh`](scripts/verify-ios-ipa.sh)
+- Guia passo a passo completo: [**`IOS_SIDESTORE_BUILD.md`**](IOS_SIDESTORE_BUILD.md)
 
-To learn more about developing your project with Expo, look at the following resources:
+---
 
-- [Expo documentation](https://docs.expo.dev/): Learn fundamentals, or go into advanced topics with our [guides](https://docs.expo.dev/guides).
-- [Learn Expo tutorial](https://docs.expo.dev/tutorial/introduction/): Follow a step-by-step tutorial where you'll create a project that runs on Android, iOS, and the web.
+## Verificação de Qualidade
 
-## Join the community
-
-Join our community of developers creating universal apps.
-
-- [Expo on GitHub](https://github.com/expo/expo): View our open source platform and contribute.
-- [Discord community](https://chat.expo.dev): Chat with Expo users and ask questions.
+```powershell
+npx tsc --noEmit
+npm run lint
+```

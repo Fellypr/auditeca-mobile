@@ -1,0 +1,166 @@
+name: iOS Unsigned IPA (SideStore)
+
+on:
+  workflow_dispatch:
+    inputs:
+      api_url:
+        description: 'URL do backend principal (EXPO_PUBLIC_API_URL)'
+        required: false
+        default: 'https://3-d-synchronized-audiobook-reader.vercel.app'
+        type: string
+      audiobook_api_url:
+        description: 'URL da VPS Edge-TTS (EXPO_PUBLIC_AUDIOBOOK_API_URL)'
+        required: false
+        default: 'https://auditeca-api.duckdns.org'
+        type: string
+
+concurrency:
+  group: ios-unsigned-ipa-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-ios-ipa:
+    name: Build iOS Unsigned IPA (iphoneos / arm64)
+    runs-on: macos-15
+    timeout-minutes: 45
+
+    env:
+      EXPO_PUBLIC_API_URL: ${{ inputs.api_url || vars.EXPO_PUBLIC_API_URL || 'https://3-d-synchronized-audiobook-reader.vercel.app' }}
+      EXPO_PUBLIC_AUDIOBOOK_API_URL: ${{ inputs.audiobook_api_url || vars.EXPO_PUBLIC_AUDIOBOOK_API_URL || 'https://auditeca-api.duckdns.org' }}
+      NODE_ENV: production
+      CI: 'true'
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Inspect Xcode and CocoaPods toolchain
+        run: |
+          set -euo pipefail
+          LATEST_XCODE="$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [ -n "$LATEST_XCODE" ]; then
+            echo "Selecting Xcode: $LATEST_XCODE"
+            sudo xcode-select -s "$LATEST_XCODE/Contents/Developer"
+          fi
+          xcodebuild -version
+          pod --version
+
+      - name: Install JavaScript dependencies
+        run: npm ci
+
+      - name: Generate native iOS project (Expo Prebuild)
+        run: |
+          set -euo pipefail
+          echo "EXPO_PUBLIC_API_URL=$EXPO_PUBLIC_API_URL"
+          echo "EXPO_PUBLIC_AUDIOBOOK_API_URL=$EXPO_PUBLIC_AUDIOBOOK_API_URL"
+          npx expo prebuild --platform ios --clean --no-install
+
+      - name: Cache CocoaPods
+        uses: actions/cache@v4
+        with:
+          path: |
+            ios/Pods
+            ~/Library/Caches/CocoaPods
+          key: ${{ runner.os }}-pods-${{ hashFiles('package-lock.json', 'ios/Podfile', 'ios/Podfile.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-pods-${{ hashFiles('package-lock.json', 'ios/Podfile') }}-
+            ${{ runner.os }}-pods-
+
+      - name: Install CocoaPods dependencies
+        working-directory: ios
+        run: |
+          set -euo pipefail
+          pod install --repo-update
+
+      - name: Build unsigned Release .app for physical iOS device (iphoneos / arm64)
+        run: |
+          set -euo pipefail
+          WORKSPACE="$(find ios -maxdepth 1 -name '*.xcworkspace' | head -n 1)"
+          if [ -z "$WORKSPACE" ]; then
+            echo "ERROR: No .xcworkspace found in ios/"
+            exit 1
+          fi
+          echo "Detected workspace: $WORKSPACE"
+
+          SCHEME="$(node -e '
+            const { execFileSync } = require("child_process");
+            const out = execFileSync("xcodebuild", ["-list", "-json", "-workspace", process.argv[1]], { encoding: "utf8" });
+            const parsed = JSON.parse(out);
+            const schemes = (parsed.workspace && parsed.workspace.schemes) || [];
+            const preferred = schemes.find((s) => /^auditeca$/i.test(s))
+              || schemes.find((s) => !/^pods/i.test(s) && !/tests?$/i.test(s))
+              || schemes[0]
+              || "";
+            process.stdout.write(preferred);
+          ' "$WORKSPACE")"
+
+          if [ -z "$SCHEME" ]; then
+            echo "ERROR: Could not detect Xcode scheme from $WORKSPACE"
+            exit 1
+          fi
+          echo "Detected scheme: $SCHEME"
+
+          xcodebuild \
+            -workspace "$WORKSPACE" \
+            -scheme "$SCHEME" \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination "generic/platform=iOS" \
+            -derivedDataPath ios/build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGN_STYLE=Manual \
+            DEVELOPMENT_TEAM="" \
+            PROVISIONING_PROFILE_SPECIFIER="" \
+            ONLY_ACTIVE_ARCH=NO \
+            build
+
+      - name: Package unsigned .ipa for SideStore
+        run: |
+          set -euo pipefail
+          APP_PATH="$(find ios/build/Build/Products/Release-iphoneos -maxdepth 1 -name '*.app' | head -n 1)"
+          if [ -z "$APP_PATH" ] || [ ! -d "$APP_PATH" ]; then
+            echo "ERROR: Compiled .app not found in ios/build/Build/Products/Release-iphoneos"
+            exit 1
+          fi
+          echo "Found compiled app: $APP_PATH"
+
+          rm -rf build-artifacts
+          mkdir -p build-artifacts/Payload
+          cp -R "$APP_PATH" build-artifacts/Payload/
+
+          # Remove any stray code signatures or provisioning profiles so SideStore can re-sign cleanly
+          find build-artifacts/Payload -name '_CodeSignature' -type d -exec rm -rf {} +
+          find build-artifacts/Payload -name 'embedded.mobileprovision' -type f -delete
+
+          (
+            cd build-artifacts
+            zip -r -y Auditeca-ios-unsigned.ipa Payload
+          )
+          ls -lh build-artifacts/Auditeca-ios-unsigned.ipa
+
+      - name: Verify unsigned .ipa (iphoneos / arm64 / SideStore checks)
+        run: |
+          set -euo pipefail
+          chmod +x scripts/verify-ios-ipa.sh
+          ./scripts/verify-ios-ipa.sh \
+            build-artifacts/Auditeca-ios-unsigned.ipa \
+            build-artifacts/ipa-verification-report.txt
+          cat build-artifacts/ipa-verification-report.txt
+
+      - name: Upload unsigned .ipa and verification report
+        uses: actions/upload-artifact@v4
+        with:
+          name: auditeca-ios-unsigned-ipa
+          path: |
+            build-artifacts/Auditeca-ios-unsigned.ipa
+            build-artifacts/ipa-verification-report.txt
+          retention-days: 30
+          if-no-files-found: error

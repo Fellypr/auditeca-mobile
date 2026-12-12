@@ -1,0 +1,223 @@
+import { Platform } from 'react-native'
+import { kv } from '@/shared/storage/kv'
+
+export const AUTH_TOKEN_KEY = 'auditeca_session_token'
+export const AUTH_COOKIE_KEY = 'auditeca_session_cookie'
+export const API_URL_STORAGE_KEY = 'auditeca_api_base_url'
+
+export const DEFAULT_API_URL =
+  (typeof process !== 'undefined' && process.env?.EXPO_PUBLIC_API_URL?.trim()) ||
+  'https://3-d-synchronized-audiobook-reader.vercel.app'
+
+export const DEFAULT_AUDIOBOOK_API_URL =
+  (typeof process !== 'undefined' && process.env?.EXPO_PUBLIC_AUDIOBOOK_API_URL?.trim()) ||
+  'https://auditeca-api.duckdns.org'
+
+const STALE_DEFAULT_URLS = new Set([
+  'http://localhost:3000',
+  'http://127.0.0.1:3000',
+  'http://10.0.2.2:3000',
+  'https://auditeca.vercel.app',
+])
+
+let cachedBaseUrl: string | null = null
+
+function normalizeBaseUrl(url: string): string {
+  let normalized = url.trim().replace(/\/+$/, '')
+  if (Platform.OS === 'android') {
+    normalized = normalized.replace(
+      /^(https?:\/\/)(localhost|127\.0\.0\.1)(:\d+)?(\/|$)/i,
+      '$110.0.2.2$3$4'
+    )
+  }
+  return normalized
+}
+
+function isStaleDefaultUrl(url: string | null): boolean {
+  if (!url) return false
+  const normalized = url.trim().replace(/\/+$/, '').toLowerCase()
+  const defaultIsRemote = /^https:\/\//i.test(DEFAULT_API_URL) && !STALE_DEFAULT_URLS.has(DEFAULT_API_URL.toLowerCase())
+  return defaultIsRemote && STALE_DEFAULT_URLS.has(normalized)
+}
+
+function isWebLocalhost(): boolean {
+  if (Platform.OS !== 'web' || typeof window === 'undefined' || !window.location) {
+    return false
+  }
+  const host = window.location.hostname
+  return host === 'localhost' || host === '127.0.0.1'
+}
+
+function shouldUseWebProxy(resolvedUrl: string): boolean {
+  if (!isWebLocalhost()) return false
+  return resolvedUrl === normalizeBaseUrl(DEFAULT_API_URL)
+}
+
+export async function getApiBaseUrl(): Promise<string> {
+  if (cachedBaseUrl !== null) return cachedBaseUrl
+  const stored = await kv.getItem(API_URL_STORAGE_KEY)
+  if (isStaleDefaultUrl(stored)) {
+    await kv.removeItem(API_URL_STORAGE_KEY)
+    const defaultNormalized = normalizeBaseUrl(DEFAULT_API_URL)
+    cachedBaseUrl = shouldUseWebProxy(defaultNormalized) ? '' : defaultNormalized
+    return cachedBaseUrl
+  }
+  const resolved = normalizeBaseUrl(stored || DEFAULT_API_URL)
+  cachedBaseUrl = shouldUseWebProxy(resolved) ? '' : resolved
+  return cachedBaseUrl
+}
+
+export function getApiBaseUrlSync(): string {
+  if (cachedBaseUrl !== null) return cachedBaseUrl
+  const stored = kv.getSync(API_URL_STORAGE_KEY)
+  if (isStaleDefaultUrl(stored)) {
+    const defaultNormalized = normalizeBaseUrl(DEFAULT_API_URL)
+    return shouldUseWebProxy(defaultNormalized) ? '' : defaultNormalized
+  }
+  const resolved = normalizeBaseUrl(stored || DEFAULT_API_URL)
+  return shouldUseWebProxy(resolved) ? '' : resolved
+}
+
+export async function setApiBaseUrl(url: string): Promise<string> {
+  const normalized = normalizeBaseUrl(url || DEFAULT_API_URL)
+  cachedBaseUrl = shouldUseWebProxy(normalized) ? '' : normalized
+  await kv.setItem(API_URL_STORAGE_KEY, normalized)
+  return normalized
+}
+
+export async function getSessionToken(): Promise<string | null> {
+  return kv.getItem(AUTH_TOKEN_KEY)
+}
+
+export async function setSessionToken(token: string | null): Promise<void> {
+  if (!token) {
+    await kv.removeItem(AUTH_TOKEN_KEY)
+    return
+  }
+  await kv.setItem(AUTH_TOKEN_KEY, token)
+}
+
+export async function getSessionCookie(): Promise<string | null> {
+  return kv.getItem(AUTH_COOKIE_KEY)
+}
+
+export async function setSessionCookie(cookie: string | null): Promise<void> {
+  if (!cookie) {
+    await kv.removeItem(AUTH_COOKIE_KEY)
+    return
+  }
+  await kv.setItem(AUTH_COOKIE_KEY, cookie)
+}
+
+export async function clearSessionAuth(): Promise<void> {
+  await Promise.all([kv.removeItem(AUTH_TOKEN_KEY), kv.removeItem(AUTH_COOKIE_KEY)])
+}
+
+export function resolveAssetUrl(pathOrUrl: string | null | undefined): string | null {
+  if (!pathOrUrl) return null
+  if (/^https?:\/\//i.test(pathOrUrl) || pathOrUrl.startsWith('file://') || pathOrUrl.startsWith('data:')) {
+    return pathOrUrl
+  }
+  const base = getApiBaseUrlSync()
+  const cleanPath = pathOrUrl.startsWith('/') ? pathOrUrl : `/${pathOrUrl}`
+  return `${base}${cleanPath}`
+}
+
+export class ApiError extends Error {
+  status: number
+  data: unknown
+
+  constructor(message: string, status: number, data?: unknown) {
+    super(message)
+    this.name = 'ApiError'
+    this.status = status
+    this.data = data
+  }
+}
+
+export interface ApiFetchOptions extends Omit<RequestInit, 'body'> {
+  body?: unknown
+  timeoutMs?: number
+  skipAuth?: boolean
+}
+
+export async function apiFetch<T>(
+  path: string,
+  options: ApiFetchOptions = {}
+): Promise<T> {
+  const { body, timeoutMs = 20000, skipAuth = false, headers: customHeaders, ...rest } = options
+
+  const baseUrl = await getApiBaseUrl()
+  const url = /^https?:\/\//i.test(path)
+    ? path
+    : `${baseUrl}${path.startsWith('/') ? path : `/${path}`}`
+
+  const headers: Record<string, string> = {
+    Accept: 'application/json',
+    ...(customHeaders as Record<string, string> | undefined),
+  }
+
+  const isFormData = typeof FormData !== 'undefined' && body instanceof FormData
+  if (body !== undefined && !isFormData && !headers['Content-Type']) {
+    headers['Content-Type'] = 'application/json'
+  }
+
+  if (!skipAuth) {
+    const [token, cookie] = await Promise.all([getSessionToken(), getSessionCookie()])
+    if (token && !headers.Authorization) {
+      headers.Authorization = `Bearer ${token}`
+    }
+    if (Platform.OS !== 'web' && cookie && !headers.Cookie) {
+      headers.Cookie = cookie
+    }
+  }
+
+  const controller = new AbortController()
+  const timeoutId = setTimeout(() => controller.abort(), timeoutMs)
+
+  try {
+    const response = await fetch(url, {
+      ...rest,
+      credentials: rest.credentials ?? (Platform.OS === 'web' ? 'same-origin' : undefined),
+      headers,
+      body:
+        body === undefined
+          ? undefined
+          : isFormData || typeof body === 'string'
+            ? (body as BodyInit)
+            : JSON.stringify(body),
+      signal: rest.signal ?? controller.signal,
+    })
+
+    const setCookieHeader = response.headers.get('set-cookie')
+    if (setCookieHeader) {
+      await setSessionCookie(setCookieHeader)
+    }
+
+    const contentType = response.headers.get('content-type') || ''
+    const isJson = contentType.includes('application/json')
+    const data = isJson ? await response.json().catch(() => null) : await response.text().catch(() => '')
+
+    if (!response.ok) {
+      const errorMessage =
+        (data && typeof data === 'object' && ('error' in data || 'message' in data)
+          ? String((data as { error?: unknown; message?: unknown }).error ?? (data as { message?: unknown }).message)
+          : null) ||
+        `Erro na requisição (${response.status})`
+      throw new ApiError(errorMessage, response.status, data)
+    }
+
+    return data as T
+  } catch (error) {
+    if (error instanceof ApiError) throw error
+    if (error instanceof Error && error.name === 'AbortError') {
+      throw new ApiError('Tempo limite excedido ao conectar com o servidor.', 408)
+    }
+    throw new ApiError(
+      error instanceof Error ? error.message : 'Falha de conexão com o servidor.',
+      0
+    )
+  } finally {
+    clearTimeout(timeoutId)
+  }
+}

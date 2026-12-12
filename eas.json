@@ -1,0 +1,36 @@
+{
+  "cli": {
+    "version": ">= 12.0.0",
+    "appVersionSource": "local"
+  },
+  "build": {
+    "development": {
+      "developmentClient": true,
+      "distribution": "internal",
+      "android": {
+        "buildType": "apk"
+      },
+      "env": {
+        "EXPO_PUBLIC_API_URL": "https://3-d-synchronized-audiobook-reader.vercel.app",
+        "EXPO_PUBLIC_AUDIOBOOK_API_URL": "https://auditeca-api.duckdns.org"
+      }
+    },
+    "preview": {
+      "distribution": "internal",
+      "android": {
+        "buildType": "apk"
+      },
+      "env": {
+        "EXPO_PUBLIC_API_URL": "https://3-d-synchronized-audiobook-reader.vercel.app",
+        "EXPO_PUBLIC_AUDIOBOOK_API_URL": "https://auditeca-api.duckdns.org"
+      }
+    },
+    "production": {
+      "autoIncrement": true,
+      "env": {
+        "EXPO_PUBLIC_API_URL": "https://3-d-synchronized-audiobook-reader.vercel.app",
+        "EXPO_PUBLIC_AUDIOBOOK_API_URL": "https://auditeca-api.duckdns.org"
+      }
+    }
+  }
+}
