@@ -156,7 +156,7 @@ if [ -n "$APP_DIR" ]; then
   done < <(find "$APP_DIR" -name '*.entitlements' -type f -print0 2>/dev/null)
 
   FOUND_RESTRICTED=0
-  for ent_file in "${ENT_FILES[@]}"; do
+  for ent_file in ${ENT_FILES[@]+"${ENT_FILES[@]}"}; do
     for restricted in "${PAID_ENTITLEMENTS[@]}"; do
       if grep -q "$restricted" "$ent_file" 2>/dev/null; then
         log_warn "Restricted/paid Apple Developer entitlement '$restricted' found in $(basename "$ent_file") — may fail re-signing with free Apple ID in SideStore"
@@ -179,7 +179,7 @@ mkdir -p "$(dirname "$REPORT_PATH")"
   echo "Date (UTC): $(date -u '+%Y-%m-%dT%H:%M:%SZ')"
   echo "Errors: $ERRORS | Warnings: $WARNINGS"
   echo "-----------------------------------------------------"
-  for line in "${REPORT_LINES[@]}"; do
+  for line in ${REPORT_LINES[@]+"${REPORT_LINES[@]}"}; do
     echo "$line"
   done
 } > "$REPORT_PATH"
