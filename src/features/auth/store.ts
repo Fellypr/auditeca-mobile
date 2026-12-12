@@ -63,7 +63,7 @@ export const useAuthStore = create<AuthState>((set) => ({
         getCachedUser(),
       ])
 
-      if (!token && !cookie) {
+      if (!token && !cookie && !cachedUser) {
         set({
           user: null,
           token: null,

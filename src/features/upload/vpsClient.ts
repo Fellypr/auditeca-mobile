@@ -1,4 +1,5 @@
 import { Platform } from 'react-native'
+import { File as ExpoFile, UploadTask, UploadType } from 'expo-file-system'
 import { ApiError, apiFetch } from '@/shared/api/client'
 import { kv } from '@/shared/storage/kv'
 import { useAuthStore } from '@/features/auth/store'
@@ -195,37 +196,103 @@ export function resolveVpsUrl(baseUrl: string, pathOrUrl?: string | null): strin
   return `${cleanBase}${cleanPath}`
 }
 
-async function appendPickedFile(
+async function appendPickedFileWeb(
   formData: FormData,
   field: string,
   picked: PickedFile,
   fallbackType: string
 ): Promise<void> {
   const mime = picked.mimeType || fallbackType
-  if (Platform.OS === 'web') {
-    if (picked.file) {
-      formData.append(field, picked.file, picked.name)
-      return
-    }
-    const res = await fetch(picked.uri)
-    const blob = await res.blob()
-    if (typeof File !== 'undefined') {
-      formData.append(
-        field,
-        new File([blob], picked.name, { type: blob.type || mime }),
-        picked.name
-      )
-    } else {
-      formData.append(field, blob, picked.name)
-    }
+  if (picked.file) {
+    formData.append(field, picked.file, picked.name)
     return
   }
+  const res = await fetch(picked.uri)
+  const blob = await res.blob()
+  if (typeof File !== 'undefined') {
+    formData.append(
+      field,
+      new File([blob], picked.name, { type: blob.type || mime }),
+      picked.name
+    )
+  } else {
+    formData.append(field, blob, picked.name)
+  }
+}
 
-  formData.append(field, {
-    uri: picked.uri,
-    name: picked.name,
-    type: mime,
-  } as unknown as Blob)
+interface NativeMultipartOptions {
+  url: string
+  picked: PickedFile
+  fieldName: string
+  fallbackMimeType: string
+  parameters: Record<string, string>
+  signal?: AbortSignal
+}
+
+/**
+ * Native iOS & Android multipart upload using Expo SDK 58 `UploadTask` + `ExpoFile`.
+ * Avoids `expo/src/winter/fetch/convertFormData` rejecting legacy RN `{ uri, name, type }` parts.
+ */
+async function uploadMultipartNative<T>(
+  options: NativeMultipartOptions
+): Promise<T> {
+  const { url, picked, fieldName, fallbackMimeType, parameters, signal } = options
+  const mimeType = picked.mimeType || fallbackMimeType
+
+  const task = new UploadTask(new ExpoFile(picked.uri), url, {
+    httpMethod: 'POST',
+    uploadType: UploadType.MULTIPART,
+    fieldName,
+    mimeType,
+    parameters,
+    sessionType: 'foreground',
+    signal,
+  })
+
+  try {
+    const result = await task.uploadAsync()
+
+    let parsedBody: unknown = null
+    if (result.body) {
+      try {
+        parsedBody = JSON.parse(result.body)
+      } catch {
+        parsedBody = null
+      }
+    }
+
+    if (result.status < 200 || result.status >= 300) {
+      let errorMsg = `Erro na VPS: ${result.status}`
+      if (parsedBody && typeof parsedBody === 'object') {
+        const errObj = parsedBody as {
+          detail?: string
+          mensagem?: string
+          error?: string
+        }
+        errorMsg = errObj.detail || errObj.mensagem || errObj.error || errorMsg
+      } else if (result.body?.trim()) {
+        errorMsg = `Erro na VPS (${result.status}): ${result.body.slice(0, 160)}`
+      }
+      throw new Error(errorMsg)
+    }
+
+    if (parsedBody === null) {
+      throw new Error('A VPS retornou uma resposta inválida (JSON esperado).')
+    }
+
+    return parsedBody as T
+  } catch (err) {
+    if (err instanceof Error && err.name === 'AbortError') {
+      throw err
+    }
+    if (err instanceof Error && err.message.startsWith('Erro na VPS')) {
+      throw err
+    }
+    const msg = err instanceof Error ? err.message : String(err)
+    throw new Error(`Falha no envio para a VPS (${url}): ${msg}`)
+  } finally {
+    task.release()
+  }
 }
 
 /**
@@ -235,61 +302,82 @@ export async function startAiGenerationJob(
   params: StartAiJobParams
 ): Promise<StartAiJobResponse> {
   const baseUrl = normalizeVpsUrl(params.vpsUrl)
-  const formData = new FormData()
+  const endpoint = `${baseUrl}/processar-livro/`
 
-  await appendPickedFile(formData, 'file', params.file, 'application/pdf')
-  formData.append('voz', params.voz || 'pt-BR-AntonioNeural')
-  formData.append('rate', params.rate || '+0%')
-  formData.append('pitch', params.pitch || '+0Hz')
-  formData.append('retornar_mapa_inline', 'false')
-
+  const parameters: Record<string, string> = {
+    voz: params.voz || 'pt-BR-AntonioNeural',
+    rate: params.rate || '+0%',
+    pitch: params.pitch || '+0Hz',
+    retornar_mapa_inline: 'false',
+  }
   if (params.termoCabecalho?.trim()) {
-    formData.append('termo_cabecalho', params.termoCabecalho.trim())
+    parameters.termo_cabecalho = params.termoCabecalho.trim()
   }
   if (params.paginaInicial && params.paginaInicial > 0) {
-    formData.append('pagina_inicial', String(params.paginaInicial))
+    parameters.pagina_inicial = String(params.paginaInicial)
   }
   if (params.paginaFinal && params.paginaFinal > 0) {
-    formData.append('pagina_final', String(params.paginaFinal))
+    parameters.pagina_final = String(params.paginaFinal)
   }
 
-  let response: Response
-  try {
-    response = await fetch(`${baseUrl}/processar-livro/`, {
-      method: 'POST',
-      body: formData,
-      signal: params.signal,
-    })
-  } catch (err) {
-    if (err instanceof Error && err.name === 'AbortError') {
-      throw err
-    }
-    const msg = err instanceof Error ? err.message : String(err)
-    throw new Error(`Falha de conexão com a VPS (${baseUrl}): ${msg}`)
-  }
-
-  if (!response.ok) {
-    let errorMsg = `Erro na VPS: ${response.status} ${response.statusText}`
-    try {
-      const errJson = (await response.json()) as {
-        detail?: string
-        mensagem?: string
-        error?: string
-      }
-      errorMsg = errJson.detail || errJson.mensagem || errJson.error || errorMsg
-    } catch {
-      // ignore non-json error body
-    }
-    throw new Error(errorMsg)
-  }
-
-  const jobData = (await response.json()) as {
+  type RawJobResponse = {
     job_id?: string
     nome_livro?: string
     total_partes?: number
     status_url?: string
     download_audio_url?: string
     download_mapa_url?: string
+  }
+
+  let jobData: RawJobResponse
+
+  if (Platform.OS !== 'web') {
+    jobData = await uploadMultipartNative<RawJobResponse>({
+      url: endpoint,
+      picked: params.file,
+      fieldName: 'file',
+      fallbackMimeType: 'application/pdf',
+      parameters,
+      signal: params.signal,
+    })
+  } else {
+    const formData = new FormData()
+    await appendPickedFileWeb(formData, 'file', params.file, 'application/pdf')
+    for (const [key, value] of Object.entries(parameters)) {
+      formData.append(key, value)
+    }
+
+    let response: Response
+    try {
+      response = await fetch(endpoint, {
+        method: 'POST',
+        body: formData,
+        signal: params.signal,
+      })
+    } catch (err) {
+      if (err instanceof Error && err.name === 'AbortError') {
+        throw err
+      }
+      const msg = err instanceof Error ? err.message : String(err)
+      throw new Error(`Falha de conexão com a VPS (${baseUrl}): ${msg}`)
+    }
+
+    if (!response.ok) {
+      let errorMsg = `Erro na VPS: ${response.status} ${response.statusText}`
+      try {
+        const errJson = (await response.json()) as {
+          detail?: string
+          mensagem?: string
+          error?: string
+        }
+        errorMsg = errJson.detail || errJson.mensagem || errJson.error || errorMsg
+      } catch {
+        // ignore non-json error body
+      }
+      throw new Error(errorMsg)
+    }
+
+    jobData = (await response.json()) as RawJobResponse
   }
 
   const jobId = jobData.job_id || ''
@@ -324,22 +412,42 @@ export async function uploadFileToVpsBiblioteca(
   signal?: AbortSignal
 ): Promise<string> {
   const baseUrl = normalizeVpsUrl(vpsUrl)
-  const formData = new FormData()
-  formData.append('user_id', userId || 'default')
-  formData.append('filename', targetFilename)
-  await appendPickedFile(formData, 'file', file, 'application/octet-stream')
-
-  const response = await fetch(`${baseUrl}/biblioteca/upload`, {
-    method: 'POST',
-    body: formData,
-    signal,
-  })
-
-  if (!response.ok) {
-    throw new Error(`Falha ao enviar ${targetFilename} para a VPS (${response.status})`)
+  const endpoint = `${baseUrl}/biblioteca/upload`
+  const parameters: Record<string, string> = {
+    user_id: userId || 'default',
+    filename: targetFilename,
   }
 
-  const data = (await response.json()) as { url?: string }
+  let data: { url?: string }
+
+  if (Platform.OS !== 'web') {
+    data = await uploadMultipartNative<{ url?: string }>({
+      url: endpoint,
+      picked: file,
+      fieldName: 'file',
+      fallbackMimeType: 'application/octet-stream',
+      parameters,
+      signal,
+    })
+  } else {
+    const formData = new FormData()
+    formData.append('user_id', parameters.user_id)
+    formData.append('filename', parameters.filename)
+    await appendPickedFileWeb(formData, 'file', file, 'application/octet-stream')
+
+    const response = await fetch(endpoint, {
+      method: 'POST',
+      body: formData,
+      signal,
+    })
+
+    if (!response.ok) {
+      throw new Error(`Falha ao enviar ${targetFilename} para a VPS (${response.status})`)
+    }
+
+    data = (await response.json()) as { url?: string }
+  }
+
   if (!data.url) {
     throw new Error(`A VPS não retornou a URL do arquivo ${targetFilename}.`)
   }

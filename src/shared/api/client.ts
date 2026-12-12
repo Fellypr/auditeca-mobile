@@ -141,6 +141,54 @@ export interface ApiFetchOptions extends Omit<RequestInit, 'body'> {
   skipAuth?: boolean
 }
 
+const COOKIE_ATTRIBUTE_NAMES = new Set([
+  'path',
+  'domain',
+  'expires',
+  'max-age',
+  'secure',
+  'httponly',
+  'samesite',
+  'priority',
+  'partitioned',
+])
+
+const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
+
+/**
+ * Extracts clean `name=value` cookie pairs from a raw `Set-Cookie` header (or
+ * already-formatted `Cookie` header), safely preserving commas inside `Expires=Mon, ...`
+ * and stripping all cookie attributes (`Path`, `Domain`, `HttpOnly`, `Secure`, `SameSite`, etc.).
+ */
+export function extractCookiePairs(rawSetCookie: string): string | null {
+  if (!rawSetCookie || !rawSetCookie.trim()) return null
+
+  // Split on commas that start a new cookie (not commas inside Expires=Day, DD Mon YYYY ...)
+  const cookieEntries = rawSetCookie.split(/,(?=\s*[^;=,\s]+=)/g)
+  const pairs: string[] = []
+  const seen = new Set<string>()
+
+  for (const entry of cookieEntries) {
+    const segments = entry.split(';')
+    for (const rawSeg of segments) {
+      const seg = rawSeg.trim()
+      if (!seg) continue
+      const eqIdx = seg.indexOf('=')
+      if (eqIdx <= 0) continue
+      const name = seg.slice(0, eqIdx).trim()
+      const lowerName = name.toLowerCase()
+      if (!name || COOKIE_ATTRIBUTE_NAMES.has(lowerName)) continue
+      const value = seg.slice(eqIdx + 1).trim()
+      if (!seen.has(name)) {
+        seen.add(name)
+        pairs.push(`${name}=${value}`)
+      }
+    }
+  }
+
+  return pairs.length > 0 ? pairs.join('; ') : null
+}
+
 export async function apiFetch<T>(
   path: string,
   options: ApiFetchOptions = {}
@@ -162,13 +210,21 @@ export async function apiFetch<T>(
     headers['Content-Type'] = 'application/json'
   }
 
+  const method = (rest.method ?? 'GET').toUpperCase()
+  if (Platform.OS !== 'web' && baseUrl && MUTATING_METHODS.has(method) && !headers.Origin) {
+    headers.Origin = baseUrl
+  }
+
   if (!skipAuth) {
     const [token, cookie] = await Promise.all([getSessionToken(), getSessionCookie()])
     if (token && !headers.Authorization) {
       headers.Authorization = `Bearer ${token}`
     }
     if (Platform.OS !== 'web' && cookie && !headers.Cookie) {
-      headers.Cookie = cookie
+      const cleanCookie = extractCookiePairs(cookie)
+      if (cleanCookie) {
+        headers.Cookie = cleanCookie
+      }
     }
   }
 
@@ -178,7 +234,7 @@ export async function apiFetch<T>(
   try {
     const response = await fetch(url, {
       ...rest,
-      credentials: rest.credentials ?? (Platform.OS === 'web' ? 'same-origin' : undefined),
+      credentials: rest.credentials ?? (Platform.OS === 'web' ? 'same-origin' : 'include'),
       headers,
       body:
         body === undefined
@@ -189,9 +245,17 @@ export async function apiFetch<T>(
       signal: rest.signal ?? controller.signal,
     })
 
+    const setAuthTokenHeader = response.headers.get('set-auth-token')
+    if (setAuthTokenHeader?.trim()) {
+      await setSessionToken(setAuthTokenHeader.trim())
+    }
+
     const setCookieHeader = response.headers.get('set-cookie')
     if (setCookieHeader) {
-      await setSessionCookie(setCookieHeader)
+      const parsedCookies = extractCookiePairs(setCookieHeader)
+      if (parsedCookies) {
+        await setSessionCookie(parsedCookies)
+      }
     }
 
     const contentType = response.headers.get('content-type') || ''

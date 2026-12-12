@@ -55,22 +55,34 @@ const COOKIE_ATTRIBUTES = new Set([
   'partitioned',
 ])
 
+const authMemoryCache = new Map<string, string>()
+
 function isWebStorageAvailable(): boolean {
   return Platform.OS === 'web' && typeof globalThis !== 'undefined' && 'localStorage' in globalThis
 }
 
 async function secureGet(key: string): Promise<string | null> {
+  if (authMemoryCache.has(key)) {
+    return authMemoryCache.get(key) ?? null
+  }
+
   try {
     if (isWebStorageAvailable()) {
-      return globalThis.localStorage.getItem(key)
+      const value = globalThis.localStorage.getItem(key)
+      if (value !== null) authMemoryCache.set(key, value)
+      return value
     }
-    return await SecureStore.getItemAsync(key)
+    const value = await SecureStore.getItemAsync(key)
+    if (value !== null) authMemoryCache.set(key, value)
+    return value
   } catch {
-    return null
+    return authMemoryCache.get(key) ?? null
   }
 }
 
 async function secureSet(key: string, value: string): Promise<void> {
+  authMemoryCache.set(key, value)
+
   try {
     if (isWebStorageAvailable()) {
       globalThis.localStorage.setItem(key, value)
@@ -78,11 +90,13 @@ async function secureSet(key: string, value: string): Promise<void> {
     }
     await SecureStore.setItemAsync(key, value)
   } catch {
-    // Ignore secure storage write failures on unsupported environments
+    // Keep in-memory fallback when Keychain/SecureStore is unavailable (e.g. SideStore)
   }
 }
 
 async function secureDelete(key: string): Promise<void> {
+  authMemoryCache.delete(key)
+
   try {
     if (isWebStorageAvailable()) {
       globalThis.localStorage.removeItem(key)
@@ -199,7 +213,10 @@ async function authRequest<T>(
       headers.Authorization = `Bearer ${storedToken}`
     }
     if (storedCookie && Platform.OS !== 'web') {
-      headers.Cookie = storedCookie
+      const sanitizedCookie = extractCookiePairs(storedCookie) ?? storedCookie
+      if (sanitizedCookie) {
+        headers.Cookie = sanitizedCookie
+      }
     }
   }
 
@@ -344,12 +361,15 @@ export async function signUpWithEmail(
 }
 
 export async function fetchSession(): Promise<AuthSessionResult | null> {
-  const [storedToken, storedCookie] = await Promise.all([
+  const [storedToken, storedCookie, cachedUser] = await Promise.all([
     getSessionToken(),
     getSessionCookie(),
+    getCachedUser(),
   ])
 
-  if (!storedToken && !storedCookie) {
+  // On native iOS, NSURLSession may hold an HttpOnly session cookie even when
+  // storedCookie is null, so still probe /api/auth/get-session if cachedUser exists.
+  if (!storedToken && !storedCookie && !cachedUser) {
     return null
   }
 
@@ -373,11 +393,12 @@ export async function fetchSession(): Promise<AuthSessionResult | null> {
 
 export async function signOutSession(): Promise<void> {
   try {
-    const [storedToken, storedCookie] = await Promise.all([
+    const [storedToken, storedCookie, cachedUser] = await Promise.all([
       getSessionToken(),
       getSessionCookie(),
+      getCachedUser(),
     ])
-    if (storedToken || storedCookie || Platform.OS === 'web') {
+    if (storedToken || storedCookie || cachedUser || Platform.OS === 'web') {
       await authRequest<unknown>('/api/auth/sign-out', {
         method: 'POST',
         body: {},
