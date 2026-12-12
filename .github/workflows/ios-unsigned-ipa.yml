@@ -62,6 +62,21 @@ jobs:
       - name: Install JavaScript dependencies
         run: npm ci
 
+      - name: Patch ExpoModulesJSI for Xcode 26.2 Swift 6.2 compatibility
+        run: |
+          node -e '
+            const fs = require("fs");
+            const p = "node_modules/expo-modules-jsi/apple/Sources/ExpoModulesJSI/Runtime/Values/JavaScriptObject.swift";
+            if (!fs.existsSync(p)) process.exit(0);
+            let src = fs.readFileSync(p, "utf8");
+            const target = "try runtime._withUnsafeGuaranteedRef { runtime in\n      try JavaScriptActor.assumeIsolated {\n        try encode(JavaScriptValue.Slot(slot), runtime)\n      }\n    }";
+            const replacement = "let slotAddress = UInt(bitPattern: slot)\n    try runtime._withUnsafeGuaranteedRef { runtime in\n      try JavaScriptActor.assumeIsolated {\n        let isolatedSlot = UnsafeMutablePointer<facebook.jsi.Value>(bitPattern: slotAddress)!\n        try encode(JavaScriptValue.Slot(isolatedSlot), runtime)\n      }\n    }";
+            if (src.includes(target)) {
+              fs.writeFileSync(p, src.replace(target, replacement), "utf8");
+              console.log("Patched JavaScriptObject.swift for Swift 6.2 sendability.");
+            }
+          '
+
       - name: Generate native iOS project (Expo Prebuild)
         run: |
           set -euo pipefail
