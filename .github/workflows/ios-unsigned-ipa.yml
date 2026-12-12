@@ -43,12 +43,20 @@ jobs:
       - name: Inspect Xcode and CocoaPods toolchain
         run: |
           set -euo pipefail
-          LATEST_XCODE="$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -n 1 || true)"
-          if [ -n "$LATEST_XCODE" ]; then
-            echo "Selecting Xcode: $LATEST_XCODE"
-            sudo xcode-select -s "$LATEST_XCODE/Contents/Developer"
+          ls -d /Applications/Xcode*.app 2>/dev/null || true
+          SELECTED_XCODE=""
+          for candidate in /Applications/Xcode_26.2*.app /Applications/Xcode_26.1*.app /Applications/Xcode_26.0*.app /Applications/Xcode.app; do
+            if [ -d "$candidate" ]; then
+              SELECTED_XCODE="$candidate"
+              break
+            fi
+          done
+          if [ -n "$SELECTED_XCODE" ]; then
+            echo "Selecting Xcode: $SELECTED_XCODE"
+            sudo xcode-select -s "$SELECTED_XCODE/Contents/Developer"
           fi
           xcodebuild -version
+          swift --version
           pod --version
 
       - name: Install JavaScript dependencies
