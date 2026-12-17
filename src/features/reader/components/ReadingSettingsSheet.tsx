@@ -1,8 +1,8 @@
 import React from 'react'
 import { Pressable, StyleSheet, Text, View } from 'react-native'
 import * as Haptics from 'expo-haptics'
-import { AlignLeft, BookOpen, Minus, Plus } from 'lucide-react-native'
-import { BottomSheetModal } from '@/shared/components'
+import { AlignLeft, Minus, Plus } from 'lucide-react-native'
+import { BookIcon, BottomSheetModal } from '@/shared/components'
 import {
   colors,
   radii,
@@ -93,9 +93,10 @@ export function ReadingSettingsSheet({
                 !hasPdf && styles.segmentBtnDisabled,
               ]}
             >
-              <BookOpen
+              <BookIcon
                 size={16}
-                color={hasPdf && viewMode === 'sheet' ? colors.accentForeground : colors.muted}
+                tintColor={hasPdf && viewMode === 'sheet' ? colors.accentForeground : undefined}
+                opacity={hasPdf && viewMode === 'sheet' ? 1 : 0.72}
               />
               <Text
                 style={[

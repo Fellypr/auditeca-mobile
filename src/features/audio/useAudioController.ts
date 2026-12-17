@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef } from 'react'
-import { AppState, type AppStateStatus } from 'react-native'
+import { AppState, Platform, type AppStateStatus } from 'react-native'
 import { setAudioModeAsync, useAudioPlayer } from 'expo-audio'
+import Constants, { ExecutionEnvironment } from 'expo-constants'
 import * as Haptics from 'expo-haptics'
 import { apiFetch } from '@/shared/api/client'
 import { kv } from '@/shared/storage/kv'
@@ -15,6 +16,8 @@ import {
 
 const TIME_UI_THROTTLE_MS = 160
 const PROGRESS_SAVE_INTERVAL_MS = 12_000
+const SUPPORTS_LOCK_SCREEN_CONTROLS =
+  Platform.OS !== 'web' && Constants.executionEnvironment !== ExecutionEnvironment.StoreClient
 
 export interface UseAudioControllerOptions {
   bookId: string | null
@@ -60,7 +63,7 @@ export function useAudioController({
   onDurationResolved,
 }: UseAudioControllerOptions): AudioController {
   const player = useAudioPlayer(audioUrl ?? null, {
-    updateInterval: 100,
+    updateInterval: 60,
   })
 
   const wordsRef = useRef<WordTiming[]>(words)
@@ -84,6 +87,19 @@ export function useAudioController({
   const lastProgressSaveRef = useRef(0)
   const lastSampleRef = useRef<{ position: number; wallMs: number } | null>(null)
   const durationPersistedRef = useRef<string | null>(null)
+  const prevBookIdRef = useRef<string | null>(bookId)
+
+  // Reset local refs cleanly when switching to a different book
+  useEffect(() => {
+    if (prevBookIdRef.current && bookId && prevBookIdRef.current !== bookId) {
+      currentTimeRef.current = 0
+      lastUiTimeUpdateRef.current = 0
+      lastProgressSaveRef.current = 0
+      lastSampleRef.current = null
+      durationPersistedRef.current = null
+    }
+    prevBookIdRef.current = bookId
+  }, [bookId])
 
   // Configure background audio mode once
   useEffect(() => {
@@ -123,9 +139,9 @@ export function useAudioController({
     }
   }, [audioUrl, bookId, coverUrl, initialDuration, initialListenedSeconds, title, words])
 
-  // Lock screen metadata when audioUrl & title are available
+  // Lock screen metadata when audioUrl & title are available (skipped on web and Expo Go)
   useEffect(() => {
-    if (!audioUrl || !title) return
+    if (!SUPPORTS_LOCK_SCREEN_CONTROLS || !audioUrl || !title) return
     try {
       player.setActiveForLockScreen(
         true,
@@ -197,6 +213,8 @@ export function useAudioController({
       if (idx !== store.activeWordIndex) {
         store.setActiveWordIndex(idx)
         onWordChangeRef.current?.(idx, safeTime)
+      } else if (forceUiUpdate) {
+        onWordChangeRef.current?.(idx, safeTime)
       }
     }
 
@@ -206,6 +224,13 @@ export function useAudioController({
       store.setTime(safeTime)
     }
   }, [])
+
+  // Re-sync word index immediately once the word map arrives
+  useEffect(() => {
+    if (words.length > 0) {
+      syncFromTime(currentTimeRef.current, true)
+    }
+  }, [words, syncFromTime])
 
   // Subscribe to native expo-audio playbackStatusUpdate events
   useEffect(() => {

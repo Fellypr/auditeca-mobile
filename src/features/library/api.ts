@@ -1,11 +1,14 @@
-import { apiFetch } from '@/shared/api/client'
+import { ApiError, apiFetch } from '@/shared/api/client'
+import { kv } from '@/shared/storage/kv'
 import { useAuthStore } from '@/features/auth/store'
+import { audioStorageManager } from '@/features/offline'
 import type { BookRecord, ProgressRecord } from '@/types'
 
 export interface LibraryDataResponse {
   books: BookRecord[]
   progress: ProgressRecord[]
   isDemoFallback: boolean
+  isOfflineFallback?: boolean
 }
 
 type BooksApiResponse =
@@ -223,21 +226,66 @@ async function fetchProgressForBooks(books: BookRecord[]): Promise<ProgressRecor
   return records
 }
 
-export async function fetchLibraryData(): Promise<LibraryDataResponse> {
-  if (useAuthStore.getState().isDemoMode) {
-    return getDemoLibraryData()
-  }
+async function getLocalOfflineLibraryFallback(): Promise<LibraryDataResponse | null> {
+  await audioStorageManager.hydrate()
+  const stored = audioStorageManager.getStoredBooks()
+  if (stored.length === 0) return null
 
-  const booksRes = await apiFetch<BooksApiResponse>('/api/books?all=1', {
-    timeoutMs: 12000,
-  })
-  const books = parseBooksResponse(booksRes)
-  const progress = await fetchProgressForBooks(books)
+  const books = stored.map((entry) => entry.book)
+  const progress: ProgressRecord[] = []
+
+  for (const entry of stored) {
+    const key = `auditeca_progress_${(entry.book.id || entry.book.name).trim().toLowerCase().replace(/[^a-z0-9]+/g, '_')}`
+    const localTime = Number(await kv.getItem(key))
+    if (Number.isFinite(localTime) && localTime > 0) {
+      progress.push({
+        id: `local-progress-${entry.bookId}`,
+        userId: entry.book.userId,
+        bookId: entry.bookId,
+        bookName: entry.book.name,
+        currentTime: localTime,
+        listenedSeconds: null,
+        updatedAt: new Date(entry.lastAccessedAt).toISOString(),
+      })
+    }
+  }
 
   return {
     books,
     progress,
     isDemoFallback: false,
+    isOfflineFallback: true,
+  }
+}
+
+export async function fetchLibraryData(): Promise<LibraryDataResponse> {
+  if (useAuthStore.getState().isDemoMode) {
+    return getDemoLibraryData()
+  }
+
+  try {
+    const booksRes = await apiFetch<BooksApiResponse>('/api/books?all=1', {
+      timeoutMs: 12000,
+    })
+    const books = parseBooksResponse(booksRes)
+    const progress = await fetchProgressForBooks(books)
+
+    return {
+      books,
+      progress,
+      isDemoFallback: false,
+      isOfflineFallback: false,
+    }
+  } catch (err) {
+    const isNetworkIssue =
+      err instanceof ApiError ? err.status === 0 || err.status === 408 : true
+    if (isNetworkIssue) {
+      const localFallback = await getLocalOfflineLibraryFallback()
+      if (localFallback) {
+        return localFallback
+      }
+    }
+    throw err
   }
 }
 
@@ -250,4 +298,5 @@ export async function deleteBook(bookId: string): Promise<void> {
   await apiFetch<{ ok?: boolean }>(`/api/books?id=${encodeURIComponent(bookId)}`, {
     method: 'DELETE',
   })
+  await audioStorageManager.removeBook(bookId)
 }

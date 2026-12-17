@@ -20,6 +20,7 @@ export function useLibraryData() {
   const books = useMemo(() => query.data?.books ?? [], [query.data?.books])
   const progress = useMemo(() => query.data?.progress ?? [], [query.data?.progress])
   const isDemoFallback = query.data?.isDemoFallback ?? false
+  const isOfflineFallback = query.data?.isOfflineFallback ?? false
 
   const dashboardBooks = useMemo(
     () => buildDashboardBooks(books, progress),
@@ -32,6 +33,7 @@ export function useLibraryData() {
     progress,
     dashboardBooks,
     isDemoFallback,
+    isOfflineFallback,
   }
 }
 

@@ -12,15 +12,13 @@ import { SafeAreaView } from 'react-native-safe-area-context'
 import * as Haptics from 'expo-haptics'
 import {
   AlertCircle,
-  BookHeadphones,
   Eye,
   EyeOff,
   Lock,
   Mail,
-  Sparkles,
   User,
 } from 'lucide-react-native'
-import { AppButton, AppInput, type AppInputRef } from '@/shared/components'
+import { AppButton, AppInput, BookIcon, type AppInputRef } from '@/shared/components'
 import { colors, radii, shadows, spacing, touchTargets, typography } from '@/shared/theme/tokens'
 import { useAuthStore } from '@/features/auth/store'
 
@@ -37,7 +35,6 @@ const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
 export default function SignInScreen() {
   const signIn = useAuthStore((state) => state.signIn)
   const signUp = useAuthStore((state) => state.signUp)
-  const enterDemoMode = useAuthStore((state) => state.enterDemoMode)
 
   const [mode, setMode] = useState<AuthMode>('sign-in')
   const [name, setName] = useState('')
@@ -47,13 +44,12 @@ export default function SignInScreen() {
   const [fieldErrors, setFieldErrors] = useState<FieldErrors>({})
   const [formError, setFormError] = useState<string | null>(null)
   const [pending, setPending] = useState(false)
-  const [enteringDemo, setEnteringDemo] = useState(false)
 
   const emailInputRef = useRef<AppInputRef>(null)
   const passwordInputRef = useRef<AppInputRef>(null)
 
   const handleModeChange = (nextMode: AuthMode) => {
-    if (nextMode === mode || pending || enteringDemo) return
+    if (nextMode === mode || pending) return
     void Haptics.selectionAsync().catch(() => {})
     setMode(nextMode)
     setFieldErrors({})
@@ -86,7 +82,7 @@ export default function SignInScreen() {
   }
 
   const handleSubmit = async () => {
-    if (pending || enteringDemo) return
+    if (pending) return
     setFormError(null)
 
     if (!validate()) {
@@ -114,17 +110,6 @@ export default function SignInScreen() {
     }
   }
 
-  const handleDemoMode = async () => {
-    if (pending || enteringDemo) return
-    setFormError(null)
-    setEnteringDemo(true)
-    try {
-      await enterDemoMode()
-    } finally {
-      setEnteringDemo(false)
-    }
-  }
-
   return (
     <SafeAreaView style={styles.safeArea} edges={['top', 'bottom']}>
       <KeyboardAvoidingView
@@ -138,7 +123,7 @@ export default function SignInScreen() {
         >
           <View style={styles.headerBlock}>
             <View style={styles.brandBadge}>
-              <BookHeadphones size={26} color={colors.accent} strokeWidth={2} />
+              <BookIcon size={32} />
             </View>
             <Text style={styles.eyebrow}>AUDITECA • AUDIOLIVROS SINCRONIZADOS</Text>
             <Text style={styles.title} accessibilityRole="header">
@@ -204,7 +189,7 @@ export default function SignInScreen() {
                   textContentType="name"
                   returnKeyType="next"
                   blurOnSubmit={false}
-                  editable={!pending && !enteringDemo}
+                  editable={!pending}
                   onSubmitEditing={() => emailInputRef.current?.focus()}
                   accessibilityLabel="Nome completo"
                   leftIcon={<User size={18} color={colors.muted} />}
@@ -231,7 +216,7 @@ export default function SignInScreen() {
                 textContentType="emailAddress"
                 returnKeyType="next"
                 blurOnSubmit={false}
-                editable={!pending && !enteringDemo}
+                editable={!pending}
                 onSubmitEditing={() => passwordInputRef.current?.focus()}
                 accessibilityLabel="Endereço de e-mail"
                 leftIcon={<Mail size={18} color={colors.muted} />}
@@ -261,7 +246,7 @@ export default function SignInScreen() {
                 autoComplete={mode === 'sign-in' ? 'current-password' : 'new-password'}
                 textContentType={mode === 'sign-in' ? 'password' : 'newPassword'}
                 returnKeyType="done"
-                editable={!pending && !enteringDemo}
+                editable={!pending}
                 onSubmitEditing={() => void handleSubmit()}
                 accessibilityLabel="Senha"
                 leftIcon={<Lock size={18} color={colors.muted} />}
@@ -302,14 +287,13 @@ export default function SignInScreen() {
               size="lg"
               fullWidth
               loading={pending}
-              disabled={enteringDemo}
               onPress={() => void handleSubmit()}
               style={styles.submitButton}
             />
 
             <Pressable
               onPress={() => handleModeChange(mode === 'sign-in' ? 'sign-up' : 'sign-in')}
-              disabled={pending || enteringDemo}
+              disabled={pending}
               accessibilityRole="button"
               accessibilityLabel={
                 mode === 'sign-in'
@@ -325,29 +309,6 @@ export default function SignInScreen() {
                 </Text>
               </Text>
             </Pressable>
-          </View>
-
-          <View style={styles.demoSection}>
-            <View style={styles.dividerRow}>
-              <View style={styles.dividerLine} />
-              <Text style={styles.dividerText}>ou</Text>
-              <View style={styles.dividerLine} />
-            </View>
-
-            <AppButton
-              title="Modo demonstração offline"
-              variant="ghost"
-              size="md"
-              fullWidth
-              loading={enteringDemo}
-              disabled={pending}
-              onPress={() => void handleDemoMode()}
-              leftIcon={<Sparkles size={16} color={colors.accent} />}
-              accessibilityLabel="Entrar no modo demonstração offline"
-            />
-            <Text style={styles.demoHint}>
-              Explore a estante e o leitor sincronizado sem conexão com o servidor.
-            </Text>
           </View>
         </ScrollView>
       </KeyboardAvoidingView>
@@ -491,34 +452,5 @@ const styles = StyleSheet.create({
   switchLinkAccent: {
     color: colors.accent,
     fontWeight: '600',
-  },
-  demoSection: {
-    marginTop: spacing.lg,
-    alignItems: 'center',
-    gap: spacing.md,
-  },
-  dividerRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    width: '100%',
-    gap: spacing.md,
-  },
-  dividerLine: {
-    flex: 1,
-    height: 1,
-    backgroundColor: colors.borderStrong,
-  },
-  dividerText: {
-    fontSize: typography.sizes.xs,
-    color: colors.subtle,
-    textTransform: 'uppercase',
-    letterSpacing: 1,
-  },
-  demoHint: {
-    fontSize: typography.sizes.xs,
-    color: colors.subtle,
-    textAlign: 'center',
-    lineHeight: 17,
-    maxWidth: 300,
   },
 })

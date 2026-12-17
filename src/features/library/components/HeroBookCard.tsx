@@ -2,8 +2,8 @@ import React from 'react'
 import { Pressable, StyleSheet, Text, View } from 'react-native'
 import Svg, { Defs, LinearGradient, Rect, Stop } from 'react-native-svg'
 import * as Haptics from 'expo-haptics'
-import { BookOpen, Headphones, Play } from 'lucide-react-native'
-import { ProgressBar } from '@/shared/components'
+import { Headphones, Play } from 'lucide-react-native'
+import { BookIcon, ProgressBar } from '@/shared/components'
 import { colors, radii, shadows, spacing, touchTargets, typography } from '@/shared/theme/tokens'
 import { formatDuration, formatPosition } from '@/shared/utils/format'
 import type { DashboardBook } from '@/types'
@@ -66,7 +66,7 @@ export function HeroBookCard({ book, onOpen }: HeroBookCardProps) {
             <View style={styles.metaList}>
               {hasProgress ? (
                 <View style={styles.metaItem}>
-                  <BookOpen size={14} color={colors.accent} />
+                  <BookIcon size={15} />
                   <Text style={[styles.metaText, typography.tabularNums]}>
                     {formatPosition(book.currentTime)}
                   </Text>

@@ -15,6 +15,7 @@ import {
 } from '@expo-google-fonts/roboto-slab'
 import { colors } from '@/shared/theme/tokens'
 import { useAuthStore } from '@/features/auth/store'
+import { useOfflineStore } from '@/features/offline'
 
 void SplashScreen.preventAutoHideAsync().catch(() => {})
 
@@ -27,6 +28,7 @@ function AuthGuard({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     void hydrateSession()
+    void useOfflineStore.getState().hydrate()
   }, [hydrateSession])
 
   useEffect(() => {

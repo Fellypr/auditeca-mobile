@@ -114,13 +114,132 @@ export async function clearSessionAuth(): Promise<void> {
 }
 
 export function resolveAssetUrl(pathOrUrl: string | null | undefined): string | null {
-  if (!pathOrUrl) return null
-  if (/^https?:\/\//i.test(pathOrUrl) || pathOrUrl.startsWith('file://') || pathOrUrl.startsWith('data:')) {
-    return pathOrUrl
+  const trimmed = pathOrUrl?.trim()
+  if (!trimmed) return null
+  if (
+    /^https?:\/\//i.test(trimmed) ||
+    trimmed.startsWith('file://') ||
+    trimmed.startsWith('data:') ||
+    trimmed.startsWith('blob:')
+  ) {
+    const defaultNormalized = normalizeBaseUrl(DEFAULT_API_URL)
+    if (shouldUseWebProxy(defaultNormalized) && trimmed.startsWith(`${defaultNormalized}/`)) {
+      return trimmed.slice(defaultNormalized.length)
+    }
+    return trimmed
+  }
+  if (trimmed.startsWith('//')) {
+    return `https:${trimmed}`
   }
   const base = getApiBaseUrlSync()
-  const cleanPath = pathOrUrl.startsWith('/') ? pathOrUrl : `/${pathOrUrl}`
-  return `${base}${cleanPath}`
+  if (trimmed.startsWith('/')) {
+    return `${base}${trimmed}`
+  }
+  if (trimmed.startsWith('api/')) {
+    return `${base}/${trimmed}`
+  }
+  return `${base}/api/books/file?pathname=${encodeURIComponent(trimmed)}`
+}
+
+export async function getAssetRequestHeaders(
+  url: string
+): Promise<Record<string, string> | undefined> {
+  if (!url) return undefined
+  const baseUrl = await getApiBaseUrl()
+  const isRelative = url.startsWith('/')
+  const targetUrl = isRelative && baseUrl ? `${baseUrl}${url}` : url
+
+  const defaultNormalized = normalizeBaseUrl(DEFAULT_API_URL)
+  const isSameApi =
+    isRelative ||
+    (Boolean(baseUrl) && targetUrl.startsWith(baseUrl)) ||
+    targetUrl.startsWith(`${defaultNormalized}/`)
+
+  if (!isSameApi) return undefined
+
+  const headers: Record<string, string> = {}
+  const [token, cookie] = await Promise.all([getSessionToken(), getSessionCookie()])
+  if (token) {
+    headers.Authorization = `Bearer ${token}`
+  }
+  if (Platform.OS !== 'web' && cookie) {
+    const cleanCookie = extractCookiePairs(cookie)
+    if (cleanCookie) {
+      headers.Cookie = cleanCookie
+    }
+  }
+  return Object.keys(headers).length > 0 ? headers : undefined
+}
+
+export async function fetchAssetJson(
+  url: string,
+  options: { timeoutMs?: number; signal?: AbortSignal } = {}
+): Promise<unknown> {
+  const { timeoutMs = 45000, signal: externalSignal } = options
+  const baseUrl = await getApiBaseUrl()
+  const isRelative = url.startsWith('/')
+  const targetUrl = isRelative && baseUrl ? `${baseUrl}${url}` : url
+
+  const defaultNormalized = normalizeBaseUrl(DEFAULT_API_URL)
+  const isSameApi =
+    isRelative ||
+    (Boolean(baseUrl) && targetUrl.startsWith(baseUrl)) ||
+    targetUrl.startsWith(`${defaultNormalized}/`)
+
+  const headers: Record<string, string> = {
+    Accept: 'application/json, text/plain;q=0.9, */*;q=0.8',
+  }
+
+  if (isSameApi) {
+    const [token, cookie] = await Promise.all([getSessionToken(), getSessionCookie()])
+    if (token) {
+      headers.Authorization = `Bearer ${token}`
+    }
+    if (Platform.OS !== 'web' && cookie) {
+      const cleanCookie = extractCookiePairs(cookie)
+      if (cleanCookie) {
+        headers.Cookie = cleanCookie
+      }
+    }
+  }
+
+  const controller = new AbortController()
+  const timeoutId = setTimeout(() => controller.abort(), timeoutMs)
+
+  try {
+    const response = await fetch(targetUrl, {
+      method: 'GET',
+      credentials: isSameApi
+        ? Platform.OS === 'web'
+          ? 'same-origin'
+          : 'include'
+        : 'omit',
+      headers,
+      signal: externalSignal ?? controller.signal,
+    })
+
+    if (!response.ok) {
+      throw new ApiError(`Falha ao baixar arquivo (${response.status})`, response.status)
+    }
+
+    const rawText = await response.text()
+    const cleaned = rawText.replace(/^\uFEFF/, '').trim()
+    if (!cleaned) {
+      return null
+    }
+    return JSON.parse(cleaned) as unknown
+  } catch (error) {
+    if (error instanceof ApiError) throw error
+    if (error instanceof Error && error.name === 'AbortError') {
+      throw new ApiError('Tempo limite excedido ao baixar o conteúdo do livro.', 408)
+    }
+    throw new ApiError(
+      error instanceof Error ? error.message : 'Falha ao baixar o conteúdo do livro.',
+      0
+    )
+  } finally {
+    clearTimeout(timeoutId)
+  }
 }
 
 export class ApiError extends Error {

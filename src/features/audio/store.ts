@@ -63,16 +63,32 @@ export const useAudioStore = create<AudioStoreState>((set, get) => ({
   toggleHandler: null,
 
   setBookMeta: (meta) =>
-    set((state) => ({
-      bookId: meta.bookId,
-      title: meta.title,
-      coverUrl: meta.coverUrl !== undefined ? meta.coverUrl : state.coverUrl,
-      audioUrl: meta.audioUrl !== undefined ? meta.audioUrl : state.audioUrl,
-      duration:
-        typeof meta.duration === 'number' && Number.isFinite(meta.duration) && meta.duration > 0
-          ? meta.duration
-          : state.duration,
-    })),
+    set((state) => {
+      const switchedBook = Boolean(meta.bookId && state.bookId && meta.bookId !== state.bookId)
+      return {
+        bookId: meta.bookId,
+        title: meta.title,
+        coverUrl: meta.coverUrl !== undefined ? meta.coverUrl : state.coverUrl,
+        audioUrl: meta.audioUrl !== undefined ? meta.audioUrl : state.audioUrl,
+        duration:
+          typeof meta.duration === 'number' && Number.isFinite(meta.duration) && meta.duration > 0
+            ? meta.duration
+            : switchedBook
+              ? 0
+              : state.duration,
+        ...(switchedBook
+          ? {
+              time: 0,
+              activeWordIndex: 0,
+              playing: false,
+              isAudioReady: false,
+              listenedSeconds: 0,
+              sleepTimerMinutes: null,
+              sleepTimerRemainingSeconds: null,
+            }
+          : {}),
+      }
+    }),
 
   setTime: (time) => {
     const safe = Number.isFinite(time) && time >= 0 ? time : 0

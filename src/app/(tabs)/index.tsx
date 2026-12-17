@@ -17,15 +17,15 @@ import * as Haptics from 'expo-haptics'
 import {
   AlertCircle,
   Bell,
-  BookOpen,
   Clock,
   Headphones,
   Plus,
   RefreshCw,
   Sparkles,
+  WifiOff,
   X,
 } from 'lucide-react-native'
-import { Skeleton } from '@/shared/components'
+import { BookIcon, Skeleton } from '@/shared/components'
 import { colors, radii, spacing, touchTargets, typography } from '@/shared/theme/tokens'
 import { formatBookCount, formatDuration, getBookReadingState } from '@/shared/utils/format'
 import { useAuthStore } from '@/features/auth/store'
@@ -92,6 +92,7 @@ export default function LibraryScreen() {
     progress,
     dashboardBooks,
     isDemoFallback,
+    isOfflineFallback,
     isLoading,
     isRefetching,
     isError,
@@ -262,6 +263,15 @@ export default function LibraryScreen() {
           </View>
         ) : null}
 
+        {isOfflineFallback ? (
+          <View style={styles.demoBanner}>
+            <WifiOff size={14} color={colors.accent} />
+            <Text style={styles.demoBannerText}>
+              Sem conexão • Exibindo livros salvos offline neste dispositivo.
+            </Text>
+          </View>
+        ) : null}
+
         {isError ? (
           <View style={styles.errorBanner} accessibilityRole="alert">
             <AlertCircle size={16} color={colors.danger} />
@@ -329,7 +339,7 @@ export default function LibraryScreen() {
 
           <View style={styles.metricsRow}>
             <View style={styles.metricCard}>
-              <BookOpen size={16} color={colors.accent} />
+              <BookIcon size={18} />
               <Text style={[styles.metricValue, typography.tabularNums]}>
                 {books.length}
               </Text>
@@ -386,6 +396,7 @@ export default function LibraryScreen() {
       heroBook,
       inProgressCount,
       isDemoFallback,
+      isOfflineFallback,
       isError,
       measuredListeningSeconds,
       query,
@@ -427,7 +438,7 @@ export default function LibraryScreen() {
       <View style={styles.topBar}>
         <View style={styles.brandRow}>
           <View style={styles.brandLogo}>
-            <BookOpen size={20} color={colors.accent} />
+            <BookIcon size={24} />
           </View>
           <View style={styles.brandTextWrap}>
             <Text style={styles.brandName}>Auditeca</Text>

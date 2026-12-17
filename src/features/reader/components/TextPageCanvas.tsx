@@ -1,4 +1,4 @@
-import React, { useCallback, useMemo, useState } from 'react'
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Platform,
   Pressable,
@@ -112,7 +112,13 @@ export const TextPageCanvas = React.memo(function TextPageCanvas({
   const lineHeight = useReaderStore((s) => s.lineHeight)
   const highlightStyle = useReaderStore((s) => s.highlight)
 
+  const scrollViewRef = useRef<React.ComponentRef<typeof ScrollView>>(null)
   const [pendingStartIndex, setPendingStartIndex] = useState<number | null>(null)
+
+  // Always start at the top when turning to a new page
+  useEffect(() => {
+    scrollViewRef.current?.scrollTo({ y: 0, animated: false })
+  }, [pageNumber])
 
   const themeTokens = readingThemes[theme]
   const fontFamily = resolveFontFamily(font)
@@ -238,6 +244,7 @@ export const TextPageCanvas = React.memo(function TextPageCanvas({
         ) : null}
 
         <ScrollView
+          ref={scrollViewRef}
           style={styles.scroll}
           contentContainerStyle={styles.scrollContent}
           showsVerticalScrollIndicator={false}

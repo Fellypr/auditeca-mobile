@@ -13,7 +13,8 @@
       "env": {
         "EXPO_PUBLIC_API_URL": "https://3-d-synchronized-audiobook-reader.vercel.app",
         "EXPO_PUBLIC_AUDIOBOOK_API_URL": "https://auditeca-api.duckdns.org"
-      }
+      },
+      "channel": "development"
     },
     "preview": {
       "distribution": "internal",
@@ -23,14 +24,16 @@
       "env": {
         "EXPO_PUBLIC_API_URL": "https://3-d-synchronized-audiobook-reader.vercel.app",
         "EXPO_PUBLIC_AUDIOBOOK_API_URL": "https://auditeca-api.duckdns.org"
-      }
+      },
+      "channel": "preview"
     },
     "production": {
       "autoIncrement": true,
       "env": {
         "EXPO_PUBLIC_API_URL": "https://3-d-synchronized-audiobook-reader.vercel.app",
         "EXPO_PUBLIC_AUDIOBOOK_API_URL": "https://auditeca-api.duckdns.org"
-      }
+      },
+      "channel": "production"
     }
   }
 }

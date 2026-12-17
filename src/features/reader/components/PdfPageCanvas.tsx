@@ -22,7 +22,8 @@ import {
   touchTargets,
   typography,
 } from '@/shared/theme/tokens'
-import type { HighlightStyle, ReadingTheme, WordTiming } from '@/types'
+import type { HighlightStyle, ReadingTheme } from '@/types'
+import type { ExtractedPdfPage, WordPosition } from '../pdfSync'
 import { useReaderStore, type PdfZoomPreset } from '../store'
 
 type WebViewHandle = {
@@ -42,38 +43,48 @@ export interface PdfHighlightRange {
 
 export interface PdfPageCanvasProps {
   pdfUrl: string
-  words: WordTiming[]
+  pdfBase64?: string | null
+  pdfHeaders?: Record<string, string>
+  wordPositions: WordPosition[]
   pageNumber: number
   totalPages: number
+  syncProgress?: { indexed: number; total: number } | null
   highlights: PdfHighlightRange[]
   activePenColor: string | null
   autoPausedOnImage: boolean
   onWordTap: (wordIndex: number) => void
   onPageCount: (numPages: number) => void
+  onPagesExtracted: (pages: ExtractedPdfPage[], isPriority: boolean) => void
   onImageOnlyPage: (pageNumber: number, isImageOnly: boolean) => void
   onCreateHighlightRange?: (startIndex: number, endIndex: number) => void
   onNextPage: () => void
   onPrevPage: () => void
   onCanvasTap?: () => void
+  onFatalPdfError?: (message: string) => void
 }
 
 type BridgeMessage =
   | { type: 'ready' }
   | { type: 'pageCount'; numPages: number }
   | { type: 'pageRendered'; pageNumber: number; isImageOnly: boolean; wordCount: number }
+  | { type: 'pagesExtracted'; pages: ExtractedPdfPage[]; isPriority: boolean }
   | { type: 'wordTap'; wordIndex: number }
   | { type: 'rangeSelect'; start: number; end: number }
   | { type: 'canvasTap' }
-  | { type: 'error'; message: string }
+  | { type: 'error'; message: string; fatal?: boolean }
 
 function buildPdfBridgeHtml(
   pdfUrl: string,
+  pdfBase64: string | null | undefined,
+  pdfHeaders: Record<string, string> | undefined,
   initialPage: number,
   initialTheme: ReadingTheme,
   initialZoom: PdfZoomPreset,
   initialHighlight: HighlightStyle
 ): string {
   const safeUrl = JSON.stringify(pdfUrl)
+  const safeBase64 = JSON.stringify(pdfBase64 ?? null)
+  const safeHeaders = JSON.stringify(pdfHeaders ?? null)
   const safeTheme = JSON.stringify(initialTheme)
   const safeHighlight = JSON.stringify(initialHighlight)
 
@@ -87,7 +98,7 @@ function buildPdfBridgeHtml(
   * { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; }
   html, body {
     width: 100%;
-    height: 100%;
+    min-height: 100%;
     overflow: auto;
     display: flex;
     align-items: flex-start;
@@ -119,19 +130,19 @@ function buildPdfBridgeHtml(
     margin: 0;
     border-radius: 3px;
     cursor: pointer;
-    transition: background-color 80ms ease;
+    transition: background-color 70ms ease;
   }
   .word-box.active-blue {
-    background: rgba(56, 130, 199, 0.28) !important;
-    box-shadow: 0 0 0 1.5px rgba(56, 130, 199, 0.65);
+    background: rgba(56, 130, 199, 0.30) !important;
+    box-shadow: 0 0 0 1.5px rgba(56, 130, 199, 0.68);
   }
   .word-box.active-underline {
     background: rgba(224, 159, 76, 0.16) !important;
     border-bottom: 2.5px solid #E09F4C;
   }
   .word-box.active-focus {
-    background: rgba(224, 159, 76, 0.42) !important;
-    box-shadow: 0 0 0 2px rgba(224, 159, 76, 0.85);
+    background: rgba(224, 159, 76, 0.44) !important;
+    box-shadow: 0 0 0 2px rgba(224, 159, 76, 0.88);
   }
   #status {
     position: fixed;
@@ -154,17 +165,27 @@ function buildPdfBridgeHtml(
 <script>
 (function() {
   const PDF_URL = ${safeUrl};
+  const PDF_BASE64 = ${safeBase64};
+  const PDF_HEADERS = ${safeHeaders};
   let pdfDoc = null;
   let currentPage = ${initialPage};
   let currentTheme = ${safeTheme};
   let currentZoom = ${initialZoom};
   let currentHighlight = ${safeHighlight};
-  let activeWordIndex = 0;
-  let totalWordCount = 0;
+  let activeWordIndex = -1;
   let highlights = [];
   let activePenColor = null;
   let penStartWord = null;
   let renderTask = null;
+  let renderSeq = 0;
+
+  // O(1) word highlight lookup & cached positions per page
+  let wordElementsMap = new Map();
+  let activeElements = [];
+  let overlayPageNumber = -1;
+  let pendingPositions = null;
+  let extractedPages = new Set();
+  let lastUserTouchMs = 0;
 
   const canvas = document.getElementById('pdf-canvas');
   const ctx = canvas.getContext('2d');
@@ -172,10 +193,33 @@ function buildPdfBridgeHtml(
   const stage = document.getElementById('stage');
   const statusEl = document.getElementById('status');
 
+  window.addEventListener('touchmove', function() {
+    lastUserTouchMs = Date.now();
+  }, { passive: true });
+
   function post(payload) {
     if (window.ReactNativeWebView && window.ReactNativeWebView.postMessage) {
       window.ReactNativeWebView.postMessage(JSON.stringify(payload));
     }
+  }
+
+  function round2(n) {
+    return Math.round(n * 100) / 100;
+  }
+
+  function getActiveClass() {
+    if (currentHighlight === 'underline') return 'active-underline';
+    if (currentHighlight === 'focus') return 'active-focus';
+    return 'active-blue';
+  }
+
+  function findSavedHighlightColor(wIdx) {
+    for (let h = 0; h < highlights.length; h++) {
+      if (wIdx >= highlights[h].start && wIdx <= highlights[h].end) {
+        return highlights[h].color + (currentTheme === 'night' ? '55' : '44');
+      }
+    }
+    return '';
   }
 
   function applyThemeVisuals() {
@@ -190,29 +234,178 @@ function buildPdfBridgeHtml(
         : 'none';
   }
 
-  function applyHighlightClasses() {
-    const boxes = overlay.querySelectorAll('.word-box');
+  function reapplyAllSavedHighlights() {
+    const boxes = overlay.children;
     for (let i = 0; i < boxes.length; i++) {
       const el = boxes[i];
       const wIdx = Number(el.dataset.wordIndex);
+      if (wIdx === activeWordIndex) continue;
       el.classList.remove('active-blue', 'active-underline', 'active-focus');
-      el.style.backgroundColor = '';
+      el.style.backgroundColor = findSavedHighlightColor(wIdx);
+    }
+    updateActiveWord(activeWordIndex, false);
+  }
 
-      if (wIdx === activeWordIndex) {
-        const cls = currentHighlight === 'underline'
-          ? 'active-underline'
-          : currentHighlight === 'focus'
-          ? 'active-focus'
-          : 'active-blue';
-        el.classList.add(cls);
-      } else {
-        for (let h = 0; h < highlights.length; h++) {
-          if (wIdx >= highlights[h].start && wIdx <= highlights[h].end) {
-            el.style.backgroundColor = highlights[h].color + (currentTheme === 'night' ? '55' : '44');
-            break;
-          }
-        }
+  function scrollElementIntoViewIfNeeded(el) {
+    if (!el) return;
+    if (Date.now() - lastUserTouchMs < 1800) return;
+    const rect = el.getBoundingClientRect();
+    const viewH = window.innerHeight || document.documentElement.clientHeight || 600;
+    const margin = Math.min(80, Math.round(viewH * 0.14));
+    if (rect.top < margin || rect.bottom > viewH - margin) {
+      try {
+        el.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'nearest' });
+      } catch (e) {
+        el.scrollIntoView();
       }
+    }
+  }
+
+  function updateActiveWord(nextIdx, allowScroll) {
+    // Clear only previously highlighted elements (O(1))
+    for (let i = 0; i < activeElements.length; i++) {
+      const prevEl = activeElements[i];
+      prevEl.classList.remove('active-blue', 'active-underline', 'active-focus');
+      const prevIdx = Number(prevEl.dataset.wordIndex);
+      prevEl.style.backgroundColor = findSavedHighlightColor(prevIdx);
+    }
+    activeElements = [];
+    activeWordIndex = nextIdx;
+
+    if (nextIdx < 0 || overlayPageNumber !== currentPage) return;
+    const els = wordElementsMap.get(nextIdx);
+    if (!els || els.length === 0) return;
+
+    const cls = getActiveClass();
+    for (let i = 0; i < els.length; i++) {
+      const el = els[i];
+      el.style.backgroundColor = '';
+      el.classList.add(cls);
+      activeElements.push(el);
+    }
+
+    if (allowScroll) {
+      scrollElementIntoViewIfNeeded(els[0]);
+    }
+  }
+
+  function renderOverlay(pageNum, positions) {
+    if (pageNum !== currentPage) return;
+    overlayPageNumber = pageNum;
+    overlay.innerHTML = '';
+    wordElementsMap = new Map();
+    activeElements = [];
+
+    if (!Array.isArray(positions) || positions.length === 0) return;
+
+    const frag = document.createDocumentFragment();
+    for (let i = 0; i < positions.length; i++) {
+      const pos = positions[i];
+      const wIdx = pos.wordIndex;
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'word-box';
+      btn.dataset.wordIndex = String(wIdx);
+      btn.style.left = pos.leftPercent + '%';
+      btn.style.top = pos.topPercent + '%';
+      btn.style.width = pos.widthPercent + '%';
+      btn.style.height = pos.heightPercent + '%';
+
+      const savedBg = findSavedHighlightColor(wIdx);
+      if (savedBg) {
+        btn.style.backgroundColor = savedBg;
+      }
+
+      btn.addEventListener('click', function(ev) {
+        ev.stopPropagation();
+        if (activePenColor) {
+          if (penStartWord === null) {
+            penStartWord = wIdx;
+            btn.style.backgroundColor = activePenColor + '77';
+          } else {
+            const start = Math.min(penStartWord, wIdx);
+            const end = Math.max(penStartWord, wIdx);
+            penStartWord = null;
+            post({ type: 'rangeSelect', start, end });
+          }
+        } else {
+          post({ type: 'wordTap', wordIndex: wIdx });
+        }
+      });
+
+      let list = wordElementsMap.get(wIdx);
+      if (!list) {
+        list = [];
+        wordElementsMap.set(wIdx, list);
+      }
+      list.push(btn);
+      frag.appendChild(btn);
+    }
+
+    overlay.appendChild(frag);
+    updateActiveWord(activeWordIndex, true);
+  }
+
+  async function extractCompactTokensFromPage(page) {
+    const baseViewport = page.getViewport({ scale: 1.0 });
+    const textContent = await page.getTextContent();
+    const compact = [];
+
+    for (const item of textContent.items) {
+      if (!item.str || !item.str.trim()) continue;
+      const tx = item.transform[4];
+      const ty = item.transform[5];
+      const fontH = Math.hypot(item.transform[2], item.transform[3]) || item.height || 12;
+      const pt = baseViewport.convertToViewportPoint(tx, ty + fontH * 0.92);
+      const parts = item.str.split(/\\s+/).filter(Boolean);
+      const strLen = Math.max(1, item.str.length);
+      let searchFrom = 0;
+
+      for (const text of parts) {
+        const offset = item.str.indexOf(text, searchFrom);
+        const safeOffset = offset >= 0 ? offset : searchFrom;
+        searchFrom = safeOffset + text.length;
+        const partLeft = pt[0] + (safeOffset / strLen) * item.width;
+        const partWidth = Math.max(4, (text.length / strLen) * item.width);
+
+        compact.push([
+          text,
+          round2(Math.max(0, Math.min(100, (partLeft / baseViewport.width) * 100))),
+          round2(Math.max(0, Math.min(100, (pt[1] / baseViewport.height) * 100))),
+          round2(Math.max(0.6, Math.min(100, (partWidth / baseViewport.width) * 100))),
+          round2(Math.max(0.8, Math.min(100, ((fontH * 1.15) / baseViewport.height) * 100)))
+        ]);
+      }
+    }
+    return compact;
+  }
+
+  async function extractAllPagesInBackground() {
+    if (!pdfDoc) return;
+    const total = pdfDoc.numPages;
+    const BATCH_SIZE = 8;
+    let batch = [];
+
+    for (let p = 1; p <= total; p++) {
+      if (extractedPages.has(p)) continue;
+      try {
+        const page = await pdfDoc.getPage(p);
+        const tokens = await extractCompactTokensFromPage(page);
+        extractedPages.add(p);
+        batch.push({ pageNumber: p, tokens });
+
+        if (batch.length >= BATCH_SIZE) {
+          post({ type: 'pagesExtracted', pages: batch, isPriority: false });
+          batch = [];
+          await new Promise(function(r) { setTimeout(r, 12); });
+        }
+      } catch (e) {
+        // Skip unreadable page without halting background extraction
+      }
+    }
+
+    if (batch.length > 0) {
+      post({ type: 'pagesExtracted', pages: batch, isPriority: false });
     }
   }
 
@@ -220,16 +413,25 @@ function buildPdfBridgeHtml(
     if (!pdfDoc) return;
     const clamped = Math.max(1, Math.min(pdfDoc.numPages, pageNum));
     currentPage = clamped;
+    const mySeq = ++renderSeq;
 
     if (renderTask) {
       try { renderTask.cancel(); } catch (e) {}
       renderTask = null;
     }
 
+    // Clear stale overlay immediately so previous page's boxes never sit over the new page
+    overlay.innerHTML = '';
+    wordElementsMap = new Map();
+    activeElements = [];
+    overlayPageNumber = -1;
+
     try {
       statusEl.style.display = 'flex';
       statusEl.textContent = 'Renderizando página ' + clamped + '...';
       const page = await pdfDoc.getPage(clamped);
+      if (mySeq !== renderSeq) return;
+
       const baseViewport = page.getViewport({ scale: 1.0 });
       const availWidth = Math.max(280, window.innerWidth - 16);
       const baseScale = availWidth / baseViewport.width;
@@ -252,85 +454,40 @@ function buildPdfBridgeHtml(
       ctx.fillRect(0, 0, displayW, displayH);
 
       applyThemeVisuals();
+      window.scrollTo(0, 0);
 
       renderTask = page.render({ canvasContext: ctx, viewport });
       await renderTask.promise;
+      if (mySeq !== renderSeq) return;
       statusEl.style.display = 'none';
 
-      // Extract interactive word overlay boxes
-      const textContent = await page.getTextContent();
-      overlay.innerHTML = '';
-      const rawBoxes = [];
-
-      for (const item of textContent.items) {
-        if (!item.str || !item.str.trim()) continue;
-        const tx = item.transform[4];
-        const ty = item.transform[5];
-        const fontH = Math.hypot(item.transform[2], item.transform[3]) || item.height || 12;
-        const pt = baseViewport.convertToViewportPoint(tx, ty + fontH * 0.92);
-        const parts = item.str.split(/\\s+/).filter(Boolean);
-        const strLen = Math.max(1, item.str.length);
-        let searchFrom = 0;
-
-        for (const text of parts) {
-          const offset = item.str.indexOf(text, searchFrom);
-          const safeOffset = offset >= 0 ? offset : searchFrom;
-          searchFrom = safeOffset + text.length;
-          const partLeft = pt[0] + (safeOffset / strLen) * item.width;
-          const partWidth = Math.max(4, (text.length / strLen) * item.width);
-
-          rawBoxes.push({
-            text,
-            left: Math.max(0, Math.min(100, (partLeft / baseViewport.width) * 100)),
-            top: Math.max(0, Math.min(100, (pt[1] / baseViewport.height) * 100)),
-            width: Math.max(0.8, Math.min(100, (partWidth / baseViewport.width) * 100)),
-            height: Math.max(1.0, Math.min(100, ((fontH * 1.15) / baseViewport.height) * 100))
-          });
-        }
-      }
-
-      const isImageOnly = rawBoxes.length < 3;
-      const estimatedPageWords = totalWordCount > 0
-        ? Math.max(1, Math.floor(totalWordCount / Math.max(1, pdfDoc.numPages)))
-        : rawBoxes.length;
-      const pageWordBase = Math.max(0, (clamped - 1) * estimatedPageWords);
-
-      for (let i = 0; i < rawBoxes.length; i++) {
-        const b = rawBoxes[i];
-        const ratio = rawBoxes.length > 1 ? i / (rawBoxes.length - 1) : 0;
-        const wIdx = Math.min(
-          Math.max(0, totalWordCount - 1),
-          pageWordBase + Math.round(ratio * Math.max(0, estimatedPageWords - 1))
-        );
-        const btn = document.createElement('button');
-        btn.type = 'button';
-        btn.className = 'word-box';
-        btn.dataset.wordIndex = String(wIdx);
-        btn.style.left = b.left + '%';
-        btn.style.top = b.top + '%';
-        btn.style.width = b.width + '%';
-        btn.style.height = b.height + '%';
-        btn.addEventListener('click', function(ev) {
-          ev.stopPropagation();
-          if (activePenColor) {
-            if (penStartWord === null) {
-              penStartWord = wIdx;
-              btn.style.backgroundColor = activePenColor + '77';
-            } else {
-              const start = Math.min(penStartWord, wIdx);
-              const end = Math.max(penStartWord, wIdx);
-              penStartWord = null;
-              post({ type: 'rangeSelect', start, end });
-            }
-          } else {
-            post({ type: 'wordTap', wordIndex: wIdx });
-          }
+      let wordCount = 0;
+      if (!extractedPages.has(clamped)) {
+        const tokens = await extractCompactTokensFromPage(page);
+        if (mySeq !== renderSeq) return;
+        extractedPages.add(clamped);
+        wordCount = tokens.length;
+        post({
+          type: 'pagesExtracted',
+          pages: [{ pageNumber: clamped, tokens }],
+          isPriority: true
         });
-        overlay.appendChild(btn);
+      } else {
+        wordCount = pendingPositions && pendingPositions.pageNumber === clamped
+          ? pendingPositions.positions.length
+          : 3;
       }
 
-      applyHighlightClasses();
-      post({ type: 'pageRendered', pageNumber: clamped, isImageOnly, wordCount: rawBoxes.length });
+      if (pendingPositions && pendingPositions.pageNumber === clamped) {
+        renderOverlay(clamped, pendingPositions.positions);
+      }
+
+      post({
+        type: 'pageRendered',
+        pageNumber: clamped,
+        isImageOnly: wordCount < 3,
+        wordCount: wordCount
+      });
     } catch (err) {
       if (err && err.name === 'RenderingCancelledException') return;
       statusEl.style.display = 'flex';
@@ -347,17 +504,19 @@ function buildPdfBridgeHtml(
     setPage: function(p) {
       if (p !== currentPage) renderPage(p);
     },
-    setActiveWord: function(idx) {
-      activeWordIndex = idx;
-      applyHighlightClasses();
+    setPagePositions: function(pageNum, positions) {
+      pendingPositions = { pageNumber: pageNum, positions: positions || [] };
+      if (pageNum === currentPage) {
+        renderOverlay(pageNum, positions || []);
+      }
     },
-    setTotalWords: function(count) {
-      totalWordCount = count || 0;
+    setActiveWord: function(idx) {
+      updateActiveWord(idx, true);
     },
     setTheme: function(t) {
       currentTheme = t;
       applyThemeVisuals();
-      applyHighlightClasses();
+      reapplyAllSavedHighlights();
     },
     setZoom: function(z) {
       if (z !== currentZoom) {
@@ -367,11 +526,11 @@ function buildPdfBridgeHtml(
     },
     setHighlightStyle: function(h) {
       currentHighlight = h;
-      applyHighlightClasses();
+      updateActiveWord(activeWordIndex, false);
     },
     setHighlights: function(list) {
       highlights = Array.isArray(list) ? list : [];
-      applyHighlightClasses();
+      reapplyAllSavedHighlights();
     },
     setPenColor: function(color) {
       activePenColor = color || null;
@@ -383,19 +542,32 @@ function buildPdfBridgeHtml(
     applyThemeVisuals();
     if (!window.pdfjsLib) {
       statusEl.textContent = 'Motor PDF indisponível offline.';
-      post({ type: 'error', message: 'pdfjsLib unavailable' });
+      post({ type: 'error', message: 'pdfjsLib unavailable', fatal: true });
       return;
     }
     window.pdfjsLib.GlobalWorkerOptions.workerSrc =
       'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
     try {
-      pdfDoc = await window.pdfjsLib.getDocument({ url: PDF_URL, withCredentials: false }).promise;
+      let docOptions;
+      if (PDF_BASE64) {
+        const raw = atob(PDF_BASE64);
+        const bytes = new Uint8Array(raw.length);
+        for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+        docOptions = { data: bytes };
+      } else {
+        docOptions = { url: PDF_URL, withCredentials: false };
+        if (PDF_HEADERS && typeof PDF_HEADERS === 'object') {
+          docOptions.httpHeaders = PDF_HEADERS;
+        }
+      }
+      pdfDoc = await window.pdfjsLib.getDocument(docOptions).promise;
       post({ type: 'pageCount', numPages: pdfDoc.numPages });
       post({ type: 'ready' });
       await renderPage(currentPage);
+      void extractAllPagesInBackground();
     } catch (err) {
       statusEl.textContent = 'Erro ao carregar PDF. Alterne para Texto Corrido.';
-      post({ type: 'error', message: String(err && err.message ? err.message : err) });
+      post({ type: 'error', message: String(err && err.message ? err.message : err), fatal: true });
     }
   }
 
@@ -408,19 +580,24 @@ function buildPdfBridgeHtml(
 
 export const PdfPageCanvas = React.memo(function PdfPageCanvas({
   pdfUrl,
-  words,
+  pdfBase64,
+  pdfHeaders,
+  wordPositions,
   pageNumber,
   totalPages,
+  syncProgress,
   highlights,
   activePenColor,
   autoPausedOnImage,
   onWordTap,
   onPageCount,
+  onPagesExtracted,
   onImageOnlyPage,
   onCreateHighlightRange,
   onNextPage,
   onPrevPage,
   onCanvasTap,
+  onFatalPdfError,
 }: PdfPageCanvasProps) {
   const webViewRef = useRef<WebViewHandle>(null)
   const [bridgeReady, setBridgeReady] = useState(false)
@@ -432,13 +609,21 @@ export const PdfPageCanvas = React.memo(function PdfPageCanvas({
   const highlightStyle = useReaderStore((s) => s.highlight)
 
   const themeTokens = readingThemes[theme]
+  const headersKey = useMemo(() => (pdfHeaders ? JSON.stringify(pdfHeaders) : ''), [pdfHeaders])
+  const hasBase64 = Boolean(pdfBase64)
 
-  // Build HTML only when pdfUrl changes; all subsequent updates go through injectJavaScript
+  // Build HTML only when pdfUrl, local base64 availability, or auth headers change
   const initialHtml = useMemo(
-    () => buildPdfBridgeHtml(pdfUrl, pageNumber, theme, pdfZoom, highlightStyle),
+    () => buildPdfBridgeHtml(pdfUrl, pdfBase64, pdfHeaders, pageNumber, theme, pdfZoom, highlightStyle),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [pdfUrl]
+    [pdfUrl, hasBase64, headersKey]
   )
+
+  // Reset bridge readiness whenever the WebView reloads a new document
+  useEffect(() => {
+    setBridgeReady(false)
+    setWebError(null)
+  }, [pdfUrl, hasBase64, headersKey])
 
   const inject = useCallback(
     (code: string) => {
@@ -449,12 +634,14 @@ export const PdfPageCanvas = React.memo(function PdfPageCanvas({
   )
 
   useEffect(() => {
-    inject(`window.__AUDITECA_BRIDGE__.setTotalWords(${words.length})`)
-  }, [inject, words.length])
-
-  useEffect(() => {
     inject(`window.__AUDITECA_BRIDGE__.setPage(${pageNumber})`)
   }, [inject, pageNumber])
+
+  useEffect(() => {
+    inject(
+      `window.__AUDITECA_BRIDGE__.setPagePositions(${pageNumber}, ${JSON.stringify(wordPositions)})`
+    )
+  }, [inject, pageNumber, wordPositions])
 
   useEffect(() => {
     inject(`window.__AUDITECA_BRIDGE__.setActiveWord(${activeWordIndex})`)
@@ -492,6 +679,11 @@ export const PdfPageCanvas = React.memo(function PdfPageCanvas({
           case 'pageCount':
             onPageCount(msg.numPages)
             break
+          case 'pagesExtracted':
+            if (Array.isArray(msg.pages) && msg.pages.length > 0) {
+              onPagesExtracted(msg.pages, Boolean(msg.isPriority))
+            }
+            break
           case 'pageRendered':
             onImageOnlyPage(msg.pageNumber, msg.isImageOnly)
             break
@@ -508,13 +700,28 @@ export const PdfPageCanvas = React.memo(function PdfPageCanvas({
             break
           case 'error':
             setWebError(msg.message)
+            if (msg.fatal) {
+              onFatalPdfError?.(msg.message)
+            }
             break
         }
       } catch {
         // Ignore malformed bridge messages
       }
     },
-    [onCanvasTap, onCreateHighlightRange, onImageOnlyPage, onPageCount, onWordTap]
+    [
+      onCanvasTap,
+      onCreateHighlightRange,
+      onFatalPdfError,
+      onImageOnlyPage,
+      onPageCount,
+      onPagesExtracted,
+      onWordTap,
+    ]
+  )
+
+  const isIndexing = Boolean(
+    syncProgress && syncProgress.total > 0 && syncProgress.indexed < syncProgress.total
   )
 
   return (
@@ -586,15 +793,28 @@ export const PdfPageCanvas = React.memo(function PdfPageCanvas({
           <Text style={[styles.pageNavText, { color: themeTokens.muted }]}>Anterior</Text>
         </Pressable>
 
-        <Text
-          style={[
-            styles.pageCounter,
-            { color: themeTokens.muted },
-            typography.tabularNums,
-          ]}
-        >
-          Folha {pageNumber} de {Math.max(1, totalPages)}
-        </Text>
+        <View style={styles.pageCounterWrap}>
+          <Text
+            style={[
+              styles.pageCounter,
+              { color: themeTokens.muted },
+              typography.tabularNums,
+            ]}
+          >
+            Folha {pageNumber} de {Math.max(1, totalPages)}
+          </Text>
+          {isIndexing && syncProgress ? (
+            <Text
+              style={[
+                styles.syncHint,
+                { color: themeTokens.muted },
+                typography.tabularNums,
+              ]}
+            >
+              Sincronizando {syncProgress.indexed}/{syncProgress.total}
+            </Text>
+          ) : null}
+        </View>
 
         <Pressable
           onPress={onNextPage}
@@ -704,9 +924,18 @@ const styles = StyleSheet.create({
     fontSize: typography.sizes.xs,
     fontWeight: '600',
   },
+  pageCounterWrap: {
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
   pageCounter: {
     fontSize: typography.sizes.xs,
     fontWeight: '600',
+  },
+  syncHint: {
+    fontSize: 10,
+    opacity: 0.75,
+    marginTop: 1,
   },
   pressed: {
     opacity: 0.65,

@@ -3,7 +3,8 @@ import { Pressable, StyleSheet, Text, View } from 'react-native'
 import { useRouter } from 'expo-router'
 import { Image } from 'expo-image'
 import * as Haptics from 'expo-haptics'
-import { BookOpen, Pause, Play } from 'lucide-react-native'
+import { Pause, Play } from 'lucide-react-native'
+import { BookIcon } from '@/shared/components'
 import { colors, radii, shadows, spacing, touchTargets, typography } from '@/shared/theme/tokens'
 import { formatClock } from '@/shared/utils/format'
 import { useAudioStore } from '../store'
@@ -77,7 +78,7 @@ export function MiniPlayer() {
                 transition={150}
               />
             ) : (
-              <BookOpen size={18} color={colors.accent} />
+              <BookIcon size={20} />
             )}
           </View>
 

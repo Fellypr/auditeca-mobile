@@ -1,5 +1,6 @@
 export { AppButton, type AppButtonProps, type AppButtonSize, type AppButtonVariant } from './AppButton'
 export { AppInput, type AppInputProps, type AppInputRef } from './AppInput'
+export { BookIcon, type BookIconProps } from './BookIcon'
 export { ProgressBar, type ProgressBarProps } from './ProgressBar'
 export { Skeleton, type SkeletonProps } from './Skeleton'
 export { BottomSheetModal, type BottomSheetModalProps } from './BottomSheetModal'

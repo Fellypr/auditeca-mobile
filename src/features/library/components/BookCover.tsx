@@ -1,7 +1,7 @@
 import React, { useMemo, useState } from 'react'
 import { StyleSheet, Text, View, type StyleProp, type ViewStyle } from 'react-native'
 import { Image } from 'expo-image'
-import { BookOpen } from 'lucide-react-native'
+import { BookIcon } from '@/shared/components'
 import { resolveAssetUrl } from '@/shared/api/client'
 import { colors, radii, spacing, typography } from '@/shared/theme/tokens'
 
@@ -97,7 +97,7 @@ export function BookCover({
                 {initials}
               </Text>
             ) : (
-              <BookOpen size={dims.iconSize} color={colors.accent} />
+              <BookIcon size={dims.iconSize} />
             )}
           </View>
 

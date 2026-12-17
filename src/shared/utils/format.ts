@@ -142,15 +142,67 @@ export function findWordIndex(words: WordTiming[], currentTime: number): number 
   return result
 }
 
-export function sanitizeWordMap(value: unknown): WordTiming[] | null {
-  const rawWords = Array.isArray(value)
-    ? value
-    : value && typeof value === 'object' && 'words' in value && Array.isArray((value as { words?: unknown }).words)
-      ? (value as { words: unknown[] }).words
-      : value && typeof value === 'object' && 'mapa' in value && Array.isArray((value as { mapa?: unknown }).mapa)
-        ? (value as { mapa: unknown[] }).mapa
-        : null
+function extractRawWordEntries(value: unknown, depth = 0): unknown[] | null {
+  if (depth > 3 || value == null) return null
 
+  if (typeof value === 'string') {
+    const cleaned = value.replace(/^\uFEFF/, '').trim()
+    if (!cleaned) return null
+    try {
+      return extractRawWordEntries(JSON.parse(cleaned) as unknown, depth + 1)
+    } catch {
+      return null
+    }
+  }
+
+  if (Array.isArray(value)) {
+    return value
+  }
+
+  if (typeof value !== 'object') return null
+  const obj = value as Record<string, unknown>
+
+  const directKeys = [
+    'words',
+    'mapa',
+    'palavras',
+    'items',
+    'tokens',
+    'timings',
+    'entries',
+    'wordTimings',
+    'word_timings',
+  ]
+  for (const key of directKeys) {
+    if (Array.isArray(obj[key])) {
+      return obj[key] as unknown[]
+    }
+  }
+
+  if (obj.data !== undefined) {
+    const nested = extractRawWordEntries(obj.data, depth + 1)
+    if (nested && nested.length > 0) return nested
+  }
+
+  const groupKeys = ['segments', 'pages', 'chapters', 'paragraphs']
+  for (const key of groupKeys) {
+    const groups = obj[key]
+    if (!Array.isArray(groups)) continue
+    const flattened: unknown[] = []
+    for (const group of groups) {
+      const groupWords = extractRawWordEntries(group, depth + 1)
+      if (groupWords) {
+        flattened.push(...groupWords)
+      }
+    }
+    if (flattened.length > 0) return flattened
+  }
+
+  return null
+}
+
+export function sanitizeWordMap(value: unknown): WordTiming[] | null {
+  const rawWords = extractRawWordEntries(value)
   if (!rawWords || rawWords.length === 0) return null
 
   const cleaned: WordTiming[] = []
@@ -160,15 +212,30 @@ export function sanitizeWordMap(value: unknown): WordTiming[] | null {
     if (!entry || typeof entry !== 'object') continue
     const raw = entry as Record<string, unknown>
 
-    const rawWord = raw.p ?? raw.palavra ?? raw.word ?? raw.text
-    if (typeof rawWord !== 'string') continue
-    const p = rawWord.trim()
+    const rawWord = raw.p ?? raw.palavra ?? raw.word ?? raw.text ?? raw.t ?? raw.w
+    const wordStr =
+      typeof rawWord === 'string'
+        ? rawWord
+        : typeof rawWord === 'number' && Number.isFinite(rawWord)
+          ? String(rawWord)
+          : null
+    if (!wordStr) continue
+    const p = wordStr.trim()
     if (!p) continue
 
-    const rawStart = Number(raw.i ?? raw.inicio ?? raw.start)
-    const rawEnd = Number(raw.f ?? raw.fim ?? raw.end)
+    const startCandidate =
+      raw.i ?? raw.inicio ?? raw.start ?? raw.startTime ?? raw.start_time ?? raw.offset ?? raw.s
+    const rawStart = Number(startCandidate)
+    if (!Number.isFinite(rawStart)) continue
 
-    if (!Number.isFinite(rawStart) || !Number.isFinite(rawEnd)) continue
+    const endCandidate = raw.f ?? raw.fim ?? raw.end ?? raw.endTime ?? raw.end_time ?? raw.e
+    let rawEnd = endCandidate !== undefined && endCandidate !== null ? Number(endCandidate) : NaN
+
+    if (!Number.isFinite(rawEnd)) {
+      const durCandidate = raw.d ?? raw.dur ?? raw.duration
+      const rawDur = durCandidate !== undefined && durCandidate !== null ? Number(durCandidate) : NaN
+      rawEnd = Number.isFinite(rawDur) && rawDur >= 0 ? rawStart + rawDur : rawStart + 0.35
+    }
 
     let i = Math.max(0, rawStart)
     if (i < previousStart) {

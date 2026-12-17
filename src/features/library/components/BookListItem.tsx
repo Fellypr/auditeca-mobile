@@ -1,16 +1,22 @@
 import React, { useState } from 'react'
 import {
   ActivityIndicator,
+  Alert,
   Pressable,
   StyleSheet,
   Text,
   View,
 } from 'react-native'
 import * as Haptics from 'expo-haptics'
-import { CheckCircle2, Clock, Play, Trash2 } from 'lucide-react-native'
+import { CheckCircle2, Clock, Download, HardDrive, Play, Trash2, X } from 'lucide-react-native'
 import { ProgressBar } from '@/shared/components'
 import { colors, radii, spacing, touchTargets, typography } from '@/shared/theme/tokens'
 import { formatDuration, formatPosition, getBookReadingState } from '@/shared/utils/format'
+import {
+  formatBytes,
+  isNativeStorageSupported,
+  useOfflineStore,
+} from '@/features/offline'
 import type { DashboardBook } from '@/types'
 import { BookCover } from './BookCover'
 
@@ -87,6 +93,85 @@ export function BookListItem({
   const state = getBookReadingState(book)
   const actionLabel = state === 'not-started' ? 'Iniciar' : 'Continuar'
 
+  const storedEntry = useOfflineStore((s) => s.entries[book.id] ?? null)
+  const activeDownload = useOfflineStore((s) => s.activeDownloads[book.id] ?? null)
+  const downloadOffline = useOfflineStore((s) => s.downloadOffline)
+  const cancelDownload = useOfflineStore((s) => s.cancelDownload)
+  const removeOfflineBook = useOfflineStore((s) => s.removeOfflineBook)
+
+  const canOfflineDownload =
+    isNativeStorageSupported() &&
+    book.status !== 'processando' &&
+    Boolean(book.audioUrl) &&
+    !book.id.startsWith('demo-')
+  const isOfflineSaved = storedEntry?.tier === 'offline'
+  const isDownloadingOffline =
+    Boolean(activeDownload) &&
+    activeDownload?.status !== 'error' &&
+    activeDownload?.tier === 'offline'
+  const downloadPercent = isDownloadingOffline
+    ? Math.round((activeDownload?.progress ?? 0) * 100)
+    : 0
+
+  const handleOfflinePress = () => {
+    void Haptics.selectionAsync().catch(() => {})
+    if (isDownloadingOffline) {
+      cancelDownload(book.id)
+      return
+    }
+    if (isOfflineSaved) {
+      Alert.alert(
+        'Remover download offline',
+        `Deseja remover "${book.name}" do armazenamento local? O livro continuará disponível na sua conta.`,
+        [
+          { text: 'Cancelar', style: 'cancel' },
+          {
+            text: 'Remover',
+            style: 'destructive',
+            onPress: () => {
+              void removeOfflineBook(book.id)
+            },
+          },
+        ]
+      )
+      return
+    }
+    void downloadOffline(book)
+  }
+
+  const offlineActionButton = canOfflineDownload ? (
+    <Pressable
+      onPress={handleOfflinePress}
+      accessibilityRole="button"
+      accessibilityLabel={
+        isDownloadingOffline
+          ? `Cancelar download offline de ${book.name}`
+          : isOfflineSaved
+            ? `Remover download offline de ${book.name}`
+            : `Baixar ${book.name} para ouvir offline`
+      }
+      style={({ pressed }) => [
+        styles.offlineButton,
+        isOfflineSaved && styles.offlineButtonSaved,
+        isDownloadingOffline && styles.offlineButtonDownloading,
+        pressed && styles.pressed,
+      ]}
+    >
+      {isDownloadingOffline ? (
+        <View style={styles.offlineProgressInline}>
+          <Text style={[styles.offlineProgressText, typography.tabularNums]}>
+            {downloadPercent}%
+          </Text>
+          <X size={12} color={colors.accent} />
+        </View>
+      ) : isOfflineSaved ? (
+        <HardDrive size={17} color={colors.success} />
+      ) : (
+        <Download size={17} color={colors.muted} />
+      )}
+    </Pressable>
+  ) : null
+
   const handleOpen = () => {
     void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {})
     onOpen(book.id)
@@ -153,6 +238,12 @@ export function BookListItem({
         <View style={styles.gridTop}>
           <View style={styles.badgeRow}>
             <StatusBadge book={book} />
+            {isOfflineSaved ? (
+              <View style={[styles.badge, styles.badgeOffline]}>
+                <HardDrive size={11} color={colors.success} />
+                <Text style={[styles.badgeText, styles.badgeTextSuccess]}>Offline</Text>
+              </View>
+            ) : null}
           </View>
 
           <Pressable
@@ -186,6 +277,20 @@ export function BookListItem({
         </View>
 
         <View style={styles.gridFooter}>
+          {isDownloadingOffline ? (
+            <View style={styles.downloadBanner}>
+              <Text style={[styles.downloadBannerText, typography.tabularNums]}>
+                Baixando para ouvir offline · {downloadPercent}%
+              </Text>
+              <ProgressBar
+                progress={Math.max(2, downloadPercent)}
+                height={4}
+                color={colors.info}
+                trackColor={colors.elevated}
+              />
+            </View>
+          ) : null}
+
           {book.progressPercent !== null ? (
             <View style={styles.gridProgressWrap}>
               <View style={styles.gridProgressHeader}>
@@ -223,6 +328,8 @@ export function BookListItem({
                   <Trash2 size={17} color={colors.muted} />
                 )}
               </Pressable>
+
+              {offlineActionButton}
 
               <Pressable
                 onPress={handleOpen}
@@ -263,6 +370,14 @@ export function BookListItem({
         <View style={styles.listInfo}>
           <View style={styles.badgeRow}>
             <StatusBadge book={book} />
+            {isOfflineSaved ? (
+              <View style={[styles.badge, styles.badgeOffline]}>
+                <HardDrive size={11} color={colors.success} />
+                <Text style={[styles.badgeText, styles.badgeTextSuccess]}>
+                  Offline{storedEntry ? ` · ${formatBytes(storedEntry.sizeBytes)}` : ''}
+                </Text>
+              </View>
+            ) : null}
             {isLastRead ? (
               <Text style={styles.lastReadLabel}>Última leitura</Text>
             ) : null}
@@ -289,12 +404,40 @@ export function BookListItem({
                 </Text>
               </Text>
             ) : null}
-            {book.progressPercent !== null ? (
+            {isDownloadingOffline ? (
+            <View style={styles.downloadBanner}>
+              <Text style={[styles.downloadBannerText, typography.tabularNums]}>
+                Baixando para ouvir offline · {downloadPercent}%
+              </Text>
+              <ProgressBar
+                progress={Math.max(2, downloadPercent)}
+                height={4}
+                color={colors.info}
+                trackColor={colors.elevated}
+              />
+            </View>
+          ) : null}
+
+          {book.progressPercent !== null ? (
               <Text style={[styles.percentInline, typography.tabularNums]}>
                 {book.progressPercent}%
               </Text>
             ) : null}
           </View>
+
+          {isDownloadingOffline ? (
+            <View style={styles.downloadBanner}>
+              <Text style={[styles.downloadBannerText, typography.tabularNums]}>
+                Baixando para ouvir offline · {downloadPercent}%
+              </Text>
+              <ProgressBar
+                progress={Math.max(2, downloadPercent)}
+                height={4}
+                color={colors.info}
+                trackColor={colors.elevated}
+              />
+            </View>
+          ) : null}
 
           {book.progressPercent !== null ? (
             <ProgressBar
@@ -328,6 +471,8 @@ export function BookListItem({
                 <Trash2 size={18} color={colors.muted} />
               )}
             </Pressable>
+
+            {offlineActionButton}
 
             <Pressable
               onPress={handleOpen}
@@ -468,6 +613,47 @@ const styles = StyleSheet.create({
   badgeNew: {
     backgroundColor: colors.elevated,
     borderColor: colors.borderStrong,
+  },
+  badgeOffline: {
+    backgroundColor: 'rgba(63, 185, 80, 0.14)',
+    borderColor: 'rgba(63, 185, 80, 0.34)',
+  },
+  downloadBanner: {
+    gap: 4,
+  },
+  downloadBannerText: {
+    fontSize: 11,
+    fontWeight: '600',
+    color: colors.info,
+  },
+  offlineButton: {
+    minWidth: touchTargets.compactHeight,
+    minHeight: touchTargets.compactHeight,
+    borderRadius: radii.md,
+    borderWidth: 1,
+    borderColor: colors.borderStrong,
+    backgroundColor: colors.elevated,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: spacing.xs,
+  },
+  offlineButtonSaved: {
+    backgroundColor: 'rgba(63, 185, 80, 0.14)',
+    borderColor: 'rgba(63, 185, 80, 0.36)',
+  },
+  offlineButtonDownloading: {
+    backgroundColor: colors.accentMuted,
+    borderColor: colors.accent,
+  },
+  offlineProgressInline: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 2,
+  },
+  offlineProgressText: {
+    fontSize: 11,
+    fontWeight: '700',
+    color: colors.accent,
   },
   badgeText: {
     fontSize: 11,

@@ -1,7 +1,7 @@
 import React from 'react'
 import { StyleSheet, Text, View } from 'react-native'
-import { BookOpen, Plus, SearchX } from 'lucide-react-native'
-import { AppButton } from '@/shared/components'
+import { Plus, SearchX } from 'lucide-react-native'
+import { AppButton, BookIcon } from '@/shared/components'
 import { colors, radii, spacing, typography } from '@/shared/theme/tokens'
 
 export interface LibraryEmptyStateProps {
@@ -25,7 +25,7 @@ export function LibraryEmptyState({
     return (
       <View style={styles.card}>
         <View style={styles.iconBox}>
-          <BookOpen size={30} color={colors.accent} />
+          <BookIcon size={34} />
         </View>
 
         <Text style={styles.title}>Sua estante aguarda o primeiro livro</Text>

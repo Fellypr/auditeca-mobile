@@ -2,7 +2,8 @@ import React from 'react'
 import { Platform, StyleSheet, View } from 'react-native'
 import { Tabs } from 'expo-router'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
-import { Bell, BookOpen, PlusCircle, User } from 'lucide-react-native'
+import { Bell, PlusCircle, User } from 'lucide-react-native'
+import { BookIcon } from '@/shared/components'
 import { colors, spacing, typography } from '@/shared/theme/tokens'
 import { MiniPlayer } from '@/features/audio/components/MiniPlayer'
 
@@ -41,7 +42,9 @@ export default function TabsLayout() {
           options={{
             title: 'Biblioteca',
             tabBarAccessibilityLabel: 'Biblioteca de audiolivros',
-            tabBarIcon: ({ color, size }) => <BookOpen size={size} color={color} />,
+            tabBarIcon: ({ focused, size }) => (
+              <BookIcon size={size} opacity={focused ? 1 : 0.48} />
+            ),
           }}
         />
         <Tabs.Screen

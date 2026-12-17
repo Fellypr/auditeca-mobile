@@ -1,13 +1,19 @@
 import React, { useEffect, useState } from 'react'
-import { Alert, Platform, ScrollView, StyleSheet, Text, View } from 'react-native'
+import { Alert, Platform, Pressable, ScrollView, StyleSheet, Switch, Text, View } from 'react-native'
 import { SafeAreaView } from 'react-native-safe-area-context'
 import { useQuery } from '@tanstack/react-query'
-import { BookOpen, Clock, Globe, LogOut, CheckCircle2, Sparkles } from 'lucide-react-native'
+import { Clock, Globe, HardDrive, LogOut, CheckCircle2, Sparkles, Trash2 } from 'lucide-react-native'
 import { colors, radii, spacing, typography } from '@/shared/theme/tokens'
-import { AppButton, AppInput } from '@/shared/components'
+import { AppButton, AppInput, BookIcon, ProgressBar } from '@/shared/components'
 import { apiFetch, DEFAULT_API_URL, getApiBaseUrl, setApiBaseUrl } from '@/shared/api/client'
 import { buildDashboardBooks, formatBookCount, formatDuration, getBookReadingState } from '@/shared/utils/format'
 import { useAuthStore } from '@/features/auth/store'
+import {
+  CACHE_LIMIT_PRESETS_MB,
+  formatBytes,
+  isNativeStorageSupported,
+  useOfflineStore,
+} from '@/features/offline'
 import type { BookRecord, ProgressRecord } from '@/types'
 
 function getInitials(name?: string | null): string {
@@ -25,6 +31,38 @@ export default function ProfileScreen() {
   const [savingUrl, setSavingUrl] = useState(false)
   const [urlFeedback, setUrlFeedback] = useState<string | null>(null)
   const [signingOut, setSigningOut] = useState(false)
+  const [clearingCache, setClearingCache] = useState(false)
+  const [cacheFeedback, setCacheFeedback] = useState<string | null>(null)
+
+  const cacheUsedBytes = useOfflineStore((s) => s.cacheUsedBytes)
+  const cacheCount = useOfflineStore((s) => s.cacheCount)
+  const offlineUsedBytes = useOfflineStore((s) => s.offlineUsedBytes)
+  const offlineCount = useOfflineStore((s) => s.offlineCount)
+  const storageSettings = useOfflineStore((s) => s.settings)
+  const clearAutoCache = useOfflineStore((s) => s.clearAutoCache)
+  const setCacheLimitMb = useOfflineStore((s) => s.setCacheLimitMb)
+  const setAutoCacheEnabled = useOfflineStore((s) => s.setAutoCacheEnabled)
+
+  const cacheLimitMb = Math.round(storageSettings.cacheLimitBytes / (1024 * 1024))
+  const cachePercent =
+    storageSettings.cacheLimitBytes > 0
+      ? Math.min(100, Math.round((cacheUsedBytes / storageSettings.cacheLimitBytes) * 100))
+      : 0
+
+  const handleClearCache = async () => {
+    setClearingCache(true)
+    setCacheFeedback(null)
+    try {
+      const reclaimed = await clearAutoCache()
+      setCacheFeedback(
+        reclaimed > 0
+          ? `${formatBytes(reclaimed)} de cache temporário liberados.`
+          : 'Nenhum arquivo elegível para limpeza (livro em reprodução é protegido).'
+      )
+    } finally {
+      setClearingCache(false)
+    }
+  }
 
   useEffect(() => {
     void getApiBaseUrl().then((url) => setApiUrl(url || DEFAULT_API_URL))
@@ -147,7 +185,7 @@ export default function ProfileScreen() {
 
         <View style={styles.statsRow}>
           <View style={styles.statCard}>
-            <BookOpen size={20} color={colors.accent} />
+            <BookIcon size={22} />
             <Text style={styles.statValue}>{stats?.totalBooks ?? 0}</Text>
             <Text style={styles.statLabel}>
               {formatBookCount(stats?.totalBooks ?? 0).replace(/^\d+\s*/, '')}
@@ -168,6 +206,109 @@ export default function ProfileScreen() {
             <Text style={styles.statLabel}>Concluídos</Text>
           </View>
         </View>
+
+        {isNativeStorageSupported() ? (
+          <>
+            <View style={styles.sectionHeader}>
+              <HardDrive size={16} color={colors.accent} />
+              <Text style={styles.sectionTitle}>Armazenamento & Offline</Text>
+            </View>
+
+            <View style={styles.configCard}>
+              <View style={styles.storageRow}>
+                <View style={styles.storageCol}>
+                  <Text style={styles.storageLabel}>Cache automático (LRU)</Text>
+                  <Text style={[styles.storageValue, typography.tabularNums]}>
+                    {formatBytes(cacheUsedBytes)} / {formatBytes(storageSettings.cacheLimitBytes)}
+                  </Text>
+                  <Text style={styles.storageSub}>
+                    {formatBookCount(cacheCount)} em cache temporário
+                  </Text>
+                </View>
+                <View style={styles.storageColRight}>
+                  <Text style={styles.storageLabel}>Downloads offline</Text>
+                  <Text style={[styles.storageValueSuccess, typography.tabularNums]}>
+                    {formatBytes(offlineUsedBytes)}
+                  </Text>
+                  <Text style={styles.storageSub}>
+                    {formatBookCount(offlineCount)} protegidos
+                  </Text>
+                </View>
+              </View>
+
+              <ProgressBar
+                progress={cachePercent}
+                height={6}
+                color={cachePercent >= 90 ? colors.warning : colors.accent}
+                trackColor={colors.elevated}
+              />
+
+              <View style={styles.switchRow}>
+                <View style={styles.switchTextWrap}>
+                  <Text style={styles.switchTitle}>Cache automático em segundo plano</Text>
+                  <Text style={styles.switchDesc}>
+                    Baixa o áudio enquanto você ouve por streaming para evitar novas requisições.
+                  </Text>
+                </View>
+                <Switch
+                  value={storageSettings.autoCacheEnabled}
+                  onValueChange={(val) => {
+                    setCacheFeedback(null)
+                    void setAutoCacheEnabled(val)
+                  }}
+                  trackColor={{ false: colors.borderStrong, true: colors.accentMuted }}
+                  thumbColor={storageSettings.autoCacheEnabled ? colors.accent : colors.muted}
+                />
+              </View>
+
+              <View style={styles.limitSection}>
+                <Text style={styles.storageLabel}>Limite do cache automático</Text>
+                <View style={styles.limitRow}>
+                  {CACHE_LIMIT_PRESETS_MB.map((presetMb) => {
+                    const active = cacheLimitMb === presetMb
+                    return (
+                      <Pressable
+                        key={presetMb}
+                        onPress={() => {
+                          setCacheFeedback(null)
+                          void setCacheLimitMb(presetMb)
+                        }}
+                        accessibilityRole="button"
+                        accessibilityState={{ selected: active }}
+                        style={[styles.limitChip, active && styles.limitChipActive]}
+                      >
+                        <Text
+                          style={[
+                            styles.limitChipText,
+                            active && styles.limitChipTextActive,
+                            typography.tabularNums,
+                          ]}
+                        >
+                          {presetMb >= 1024 ? `${presetMb / 1024} GB` : `${presetMb} MB`}
+                        </Text>
+                      </Pressable>
+                    )
+                  })}
+                </View>
+              </View>
+
+              {cacheFeedback ? <Text style={styles.cacheFeedback}>{cacheFeedback}</Text> : null}
+
+              <AppButton
+                title="Limpar cache temporário"
+                variant="secondary"
+                loading={clearingCache}
+                disabled={cacheUsedBytes === 0}
+                onPress={() => void handleClearCache()}
+                leftIcon={<Trash2 size={16} color={colors.ink} />}
+                style={styles.saveButton}
+              />
+              <Text style={styles.storageHint}>
+                Downloads manuais marcados para ouvir offline nunca são apagados pela limpeza automática.
+              </Text>
+            </View>
+          </>
+        ) : null}
 
         <View style={styles.sectionHeader}>
           <Globe size={16} color={colors.accent} />
@@ -314,6 +455,97 @@ const styles = StyleSheet.create({
   },
   saveButton: {
     alignSelf: 'flex-start',
+  },
+  storageRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    gap: spacing.md,
+  },
+  storageCol: {
+    flex: 1,
+    gap: 2,
+  },
+  storageColRight: {
+    alignItems: 'flex-end',
+    gap: 2,
+  },
+  storageLabel: {
+    fontSize: typography.sizes.xs,
+    fontWeight: '600',
+    color: colors.muted,
+  },
+  storageValue: {
+    fontFamily: typography.fontBrandSemiBold,
+    fontSize: typography.sizes.base,
+    color: colors.ink,
+  },
+  storageValueSuccess: {
+    fontFamily: typography.fontBrandSemiBold,
+    fontSize: typography.sizes.base,
+    color: colors.success,
+  },
+  storageSub: {
+    fontSize: 11,
+    color: colors.subtle,
+  },
+  switchRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: spacing.md,
+    paddingTop: spacing.xs,
+  },
+  switchTextWrap: {
+    flex: 1,
+    gap: 2,
+  },
+  switchTitle: {
+    fontSize: typography.sizes.sm,
+    fontWeight: '600',
+    color: colors.ink,
+  },
+  switchDesc: {
+    fontSize: typography.sizes.xs,
+    color: colors.muted,
+    lineHeight: 17,
+  },
+  limitSection: {
+    gap: spacing.sm,
+  },
+  limitRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: spacing.sm,
+  },
+  limitChip: {
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.xs + 2,
+    borderRadius: radii.full,
+    borderWidth: 1,
+    borderColor: colors.borderStrong,
+    backgroundColor: colors.elevated,
+  },
+  limitChipActive: {
+    borderColor: colors.accent,
+    backgroundColor: colors.accentMuted,
+  },
+  limitChipText: {
+    fontSize: typography.sizes.xs,
+    fontWeight: '600',
+    color: colors.muted,
+  },
+  limitChipTextActive: {
+    color: colors.accent,
+    fontWeight: '700',
+  },
+  cacheFeedback: {
+    fontSize: typography.sizes.xs,
+    color: colors.accent,
+  },
+  storageHint: {
+    fontSize: 11,
+    color: colors.subtle,
+    lineHeight: 16,
   },
   footerSection: {
     marginTop: spacing.sm,
