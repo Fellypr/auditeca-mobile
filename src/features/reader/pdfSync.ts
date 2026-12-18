@@ -23,7 +23,7 @@ export interface PageTokenBox {
 
 export interface PageWordRange {
   pageNumber: number // 1-indexed
-  startWordIndex: number // -1 when page has no spoken words (image-only / front-matter)
+  startWordIndex: number // -1 when page has no spoken words (image-only / front-matter / missing audio)
   endWordIndex: number // -1 when page has no spoken words
   isImageOnly: boolean
   isAnchored: boolean
@@ -49,11 +49,20 @@ interface AudioToken {
   text: string
 }
 
+type PostingList = number | number[]
+
+interface AudioNgramIndex {
+  audioTokens: AudioToken[]
+  index4: Map<string, PostingList>
+  getIndex3: () => Map<string, PostingList>
+  getIndex2: () => Map<string, PostingList>
+}
+
 export interface PreparedAudioIndex {
   words: WordTiming[]
   audioTokens: AudioToken[]
-  /** Normalized token -> sorted list of indices in `audioTokens` */
-  indexByNorm: Map<string, number[]>
+  /** Compact inverted n-gram index over `audioTokens` (4-gram eager, 3/2-gram lazy) */
+  ngramIndex: AudioNgramIndex
   /** wordIndex -> first index in `audioTokens` */
   firstAudioIdxByWord: Int32Array
 }
@@ -90,13 +99,81 @@ function isTokenMatch(tokenNorm: string, audioNorm: string): boolean {
   return false
 }
 
+function addPosting(map: Map<string, PostingList>, key: string, pos: number): void {
+  const existing = map.get(key)
+  if (existing === undefined) {
+    map.set(key, pos)
+  } else if (typeof existing === 'number') {
+    map.set(key, [existing, pos])
+  } else {
+    existing.push(pos)
+  }
+}
+
+function lowerBound(arr: number[], target: number): number {
+  let lo = 0
+  let hi = arr.length
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1
+    if (arr[mid] < target) lo = mid + 1
+    else hi = mid
+  }
+  return lo
+}
+
+function createAudioNgramIndex(audioTokens: AudioToken[]): AudioNgramIndex {
+  const index4 = new Map<string, PostingList>()
+  const len = audioTokens.length
+
+  for (let i = 0; i <= len - 4; i++) {
+    const a0 = audioTokens[i].norm
+    const a1 = audioTokens[i + 1].norm
+    const a2 = audioTokens[i + 2].norm
+    const a3 = audioTokens[i + 3].norm
+    if (!a0 || !a1 || !a2 || !a3) continue
+    addPosting(index4, `${a0}|${a1}|${a2}|${a3}`, i)
+  }
+
+  let index3: Map<string, PostingList> | null = null
+  let index2: Map<string, PostingList> | null = null
+
+  return {
+    audioTokens,
+    index4,
+    getIndex3: () => {
+      if (!index3) {
+        index3 = new Map<string, PostingList>()
+        for (let i = 0; i <= len - 3; i++) {
+          const a0 = audioTokens[i].norm
+          const a1 = audioTokens[i + 1].norm
+          const a2 = audioTokens[i + 2].norm
+          if (!a0 || !a1 || !a2) continue
+          addPosting(index3, `${a0}|${a1}|${a2}`, i)
+        }
+      }
+      return index3
+    },
+    getIndex2: () => {
+      if (!index2) {
+        index2 = new Map<string, PostingList>()
+        for (let i = 0; i <= len - 2; i++) {
+          const a0 = audioTokens[i].norm
+          const a1 = audioTokens[i + 1].norm
+          if (a0.length < 4 || a1.length < 4) continue
+          addPosting(index2, `${a0}|${a1}`, i)
+        }
+      }
+      return index2
+    },
+  }
+}
+
 /**
- * Pre-builds audio token list and inverted index once per book so page anchor
- * searches run in sub-millisecond time even on 500-page books on mobile CPUs.
+ * Pre-builds audio token list and inverted n-gram index once per book so page anchor
+ * searches run in sub-millisecond time even on 900-page books on mobile CPUs.
  */
 export function prepareAudioIndex(words: WordTiming[]): PreparedAudioIndex {
   const audioTokens: AudioToken[] = []
-  const indexByNorm = new Map<string, number[]>()
   const firstAudioIdxByWord = new Int32Array(words.length).fill(-1)
 
   for (let i = 0; i < words.length; i++) {
@@ -109,12 +186,6 @@ export function prepareAudioIndex(words: WordTiming[]): PreparedAudioIndex {
         firstAudioIdxByWord[i] = idx
       }
       audioTokens.push({ norm, wordIndex: i, text: part })
-      const bucket = indexByNorm.get(norm)
-      if (bucket) {
-        bucket.push(idx)
-      } else {
-        indexByNorm.set(norm, [idx])
-      }
     }
   }
 
@@ -128,7 +199,8 @@ export function prepareAudioIndex(words: WordTiming[]): PreparedAudioIndex {
     }
   }
 
-  return { words, audioTokens, indexByNorm, firstAudioIdxByWord }
+  const ngramIndex = createAudioNgramIndex(audioTokens)
+  return { words, audioTokens, ngramIndex, firstAudioIdxByWord }
 }
 
 /**
@@ -388,78 +460,6 @@ export function sortTokensInReadingOrder(tokens: PageTokenBox[]): PageTokenBox[]
   ]
 }
 
-/**
- * Flags running headers, running footers, and isolated page numbers in the top/bottom
- * edge bands (< 8.5% or > 91.5%) so they do not pull page anchors backwards into the
- * previous page when those headers are not spoken in the audiobook.
- */
-function markRunningHeadersAndFooters(pages: { pageNumber: number; tokens: PageTokenBox[] }[]) {
-  const topLineSignatures = new Map<string, number>()
-  const bottomLineSignatures = new Map<string, number>()
-
-  const getEdgeLineSig = (lineTokens: PageTokenBox[]): string =>
-    lineTokens
-      .filter((t) => !/^\d+$/.test(t.norm))
-      .map((t) => t.norm)
-      .join(' ')
-      .trim()
-
-  const pageLines = pages.map((p) => groupIntoVisualLines(p.tokens))
-
-  if (pages.length >= 4) {
-    for (let i = 0; i < pages.length; i++) {
-      const lines = pageLines[i]
-      const seenTop = new Set<string>()
-      const seenBottom = new Set<string>()
-      for (const line of lines) {
-        if (line.top < 8.5) {
-          const sig = getEdgeLineSig(line.tokens)
-          if (sig && !seenTop.has(sig)) {
-            seenTop.add(sig)
-            topLineSignatures.set(sig, (topLineSignatures.get(sig) ?? 0) + 1)
-          }
-        } else if (line.top > 91.5) {
-          const sig = getEdgeLineSig(line.tokens)
-          if (sig && !seenBottom.has(sig)) {
-            seenBottom.add(sig)
-            bottomLineSignatures.set(sig, (bottomLineSignatures.get(sig) ?? 0) + 1)
-          }
-        }
-      }
-    }
-  }
-
-  const repeatThreshold = Math.max(3, Math.floor(pages.length * 0.25))
-
-  for (let i = 0; i < pages.length; i++) {
-    const lines = pageLines[i]
-    for (const line of lines) {
-      const isTopEdge = line.top < 8.5
-      const isBottomEdge = line.top > 91.5
-      if (!isTopEdge && !isBottomEdge) continue
-
-      const allNumeric =
-        line.tokens.length <= 2 &&
-        line.tokens.every((t) => /^\d+$/.test(t.norm) || /^[ivxlcdm]+$/.test(t.norm))
-
-      if (allNumeric) {
-        for (const t of line.tokens) t.isEdgeChrome = true
-        continue
-      }
-
-      if (pages.length >= 4) {
-        const sig = getEdgeLineSig(line.tokens)
-        const count = isTopEdge
-          ? (topLineSignatures.get(sig) ?? 0)
-          : (bottomLineSignatures.get(sig) ?? 0)
-        if (sig && count >= repeatThreshold) {
-          for (const t of line.tokens) t.isEdgeChrome = true
-        }
-      }
-    }
-  }
-}
-
 function isLineBreakHyphenPair(curr: PageTokenBox, next: PageTokenBox): boolean {
   if (!curr || !next) return false
   if (!/[\-\u2010\u00AD]$/.test(curr.text) || /[-—–]{2,}$/.test(curr.text)) return false
@@ -467,510 +467,1034 @@ function isLineBreakHyphenPair(curr: PageTokenBox, next: PageTokenBox): boolean 
   return next.topPercent > curr.topPercent + 0.5
 }
 
-interface CollapsedToken {
-  norm: string
-  /** Index into the original `pageTokens` array */
-  origIndex: number
-}
+/**
+ * Detects repetitive running headers/footers (including per-chapter headers repeating on >= 3 pages)
+ * and standalone page numbers in the top/bottom bands so they cannot hijack page anchoring.
+ */
+function detectRunningChromeByPage(pageTokensList: PageTokenBox[][]): boolean[][] {
+  const numPages = pageTokensList.length
+  const chromeMasks: boolean[][] = pageTokensList.map((tokens) =>
+    new Array<boolean>(tokens.length).fill(false)
+  )
 
-function buildAnchorSequence(pageTokens: PageTokenBox[]): CollapsedToken[] {
-  const nonChrome: { token: PageTokenBox; origIndex: number }[] = []
-  for (let i = 0; i < pageTokens.length; i++) {
-    if (!pageTokens[i].isEdgeChrome) {
-      nonChrome.push({ token: pageTokens[i], origIndex: i })
+  if (numPages < 6) {
+    return chromeMasks
+  }
+
+  const signaturePages = new Map<string, Set<number>>()
+  const signatureOccurrences = new Map<string, Array<{ pageIdx: number; tokenIndices: number[] }>>()
+
+  for (let p = 0; p < numPages; p++) {
+    const tokens = pageTokensList[p]
+    if (tokens.length === 0) continue
+
+    const indexed = tokens.map((token, idx) => ({ token, idx }))
+    indexed.sort(
+      (a, b) => a.token.topPercent - b.token.topPercent || a.token.leftPercent - b.token.leftPercent
+    )
+
+    // Slightly wider vertical tolerance (1.6%) to keep small-caps header letters on one line
+    const lines: Array<{ top: number; items: Array<{ token: PageTokenBox; idx: number }> }> = []
+    for (const entry of indexed) {
+      const last = lines[lines.length - 1]
+      if (last && Math.abs(entry.token.topPercent - last.top) <= 1.6) {
+        last.items.push(entry)
+      } else {
+        lines.push({ top: entry.token.topPercent, items: [entry] })
+      }
+    }
+
+    const candidates: Array<{
+      band: 'top' | 'bottom'
+      items: Array<{ token: PageTokenBox; idx: number }>
+    }> = []
+
+    const topCount = Math.min(2, lines.length)
+    for (let i = 0; i < topCount; i++) {
+      if (lines[i].top <= 14) {
+        candidates.push({ band: 'top', items: lines[i].items })
+      }
+    }
+
+    const bottomStart = Math.max(topCount, lines.length - 2)
+    for (let i = bottomStart; i < lines.length; i++) {
+      if (lines[i].top >= 86) {
+        candidates.push({ band: 'bottom', items: lines[i].items })
+      }
+    }
+
+    for (const { band, items } of candidates) {
+      const sortedItems = [...items].sort((a, b) => a.token.leftPercent - b.token.leftPercent)
+      const tokenIndices = sortedItems.map((x) => x.idx)
+      const nonDigitNorms = sortedItems
+        .map((x) => x.token.norm)
+        .filter((n) => n && !/^\d+$/.test(n))
+
+      // Standalone page numbers in top/bottom margin
+      if (nonDigitNorms.length === 0) {
+        if (sortedItems.length <= 3) {
+          for (const idx of tokenIndices) {
+            chromeMasks[p][idx] = true
+          }
+        }
+        continue
+      }
+
+      if (nonDigitNorms.length > 14) continue
+
+      // Strip leading/trailing Roman numeral page numbers for header signature grouping
+      let sigNorms = nonDigitNorms
+      if (sigNorms.length >= 2 && /^[ivxlcdm]+$/.test(sigNorms[0])) {
+        sigNorms = sigNorms.slice(1)
+      }
+      if (sigNorms.length >= 2 && /^[ivxlcdm]+$/.test(sigNorms[sigNorms.length - 1])) {
+        sigNorms = sigNorms.slice(0, -1)
+      }
+      if (sigNorms.length === 0) continue
+
+      const key = `${band}:${sigNorms.join('|')}`
+      let pages = signaturePages.get(key)
+      if (!pages) {
+        pages = new Set<number>()
+        signaturePages.set(key, pages)
+      }
+      pages.add(p)
+
+      let occs = signatureOccurrences.get(key)
+      if (!occs) {
+        occs = []
+        signatureOccurrences.set(key, occs)
+      }
+      occs.push({ pageIdx: p, tokenIndices })
     }
   }
-  const source = nonChrome.length >= 2 ? nonChrome : pageTokens.map((t, idx) => ({ token: t, origIndex: idx }))
 
+  for (const [key, pages] of signaturePages.entries()) {
+    if (pages.size < 3) continue
+    const occs = signatureOccurrences.get(key)
+    if (!occs) continue
+    for (const occ of occs) {
+      for (const idx of occ.tokenIndices) {
+        chromeMasks[occ.pageIdx][idx] = true
+      }
+    }
+  }
+
+  return chromeMasks
+}
+
+interface CollapsedToken {
+  norm: string
+  origStart: number
+  origEnd: number
+  isChrome: boolean
+}
+
+interface AnchorCluster {
+  nGram: number
+  matchedBodyTokens: number
+  totalWeight: number
+  bestGlobalFreq: number
+  minBIdx: number
+  maxBIdx: number
+  minAudioIdx: number
+  maxAudioIdx: number
+  medianDelta: number
+}
+
+interface PageAnchorCandidate {
+  anchorAudioIdx: number
+  endAudioIdx: number
+  cluster: AnchorCluster
+  bodyLen: number
+}
+
+interface Vote {
+  bIdx: number
+  audioIdx: number
+  delta: number
+  weight: number
+  globalFreq: number
+}
+
+function buildCollapsedSequence(
+  pageTokens: PageTokenBox[],
+  chromeMask: boolean[]
+): CollapsedToken[] {
   const collapsed: CollapsedToken[] = []
-  for (let i = 0; i < source.length; i++) {
-    const curr = source[i]
-    const next = source[i + 1]
-    if (next && isLineBreakHyphenPair(curr.token, next.token)) {
-      const joinedNorm = normalizeToken(curr.token.text.slice(0, -1) + next.token.text)
+  for (let i = 0; i < pageTokens.length; i++) {
+    const curr = pageTokens[i]
+    const next = pageTokens[i + 1]
+    const currChrome = chromeMask[i] ?? false
+    const nextChrome = chromeMask[i + 1] ?? false
+    if (next && currChrome === nextChrome && isLineBreakHyphenPair(curr, next)) {
+      const joinedNorm = normalizeToken(curr.text.slice(0, -1) + next.text)
       if (joinedNorm) {
-        collapsed.push({ norm: joinedNorm, origIndex: curr.origIndex })
+        collapsed.push({
+          norm: joinedNorm,
+          origStart: i,
+          origEnd: i + 1,
+          isChrome: currChrome,
+        })
         i++
         continue
       }
     }
-    collapsed.push({ norm: curr.token.norm, origIndex: curr.origIndex })
+    collapsed.push({
+      norm: curr.norm,
+      origStart: i,
+      origEnd: i,
+      isChrome: currChrome,
+    })
   }
   return collapsed
 }
 
-function lowerBound(arr: number[], target: number): number {
-  let lo = 0
-  let hi = arr.length
-  while (lo < hi) {
-    const mid = (lo + hi) >>> 1
-    if (arr[mid] < target) lo = mid + 1
-    else hi = mid
+function buildRawSequence(pageTokens: PageTokenBox[], chromeMask: boolean[]): CollapsedToken[] {
+  return pageTokens.map((t, i) => ({
+    norm: t.norm,
+    origStart: i,
+    origEnd: i,
+    isChrome: chromeMask[i] ?? false,
+  }))
+}
+
+function summarizeClusterVotes(
+  votes: Vote[],
+  nGram: number,
+  prevEndAudioIdx: number
+): AnchorCluster {
+  const deltas = votes.map((v) => v.delta).sort((a, b) => a - b)
+  const medianDelta = deltas[deltas.length >> 1]
+
+  const byBIdx = new Map<number, Vote>()
+  for (const v of votes) {
+    const existing = byBIdx.get(v.bIdx)
+    if (
+      !existing ||
+      v.weight > existing.weight ||
+      (v.weight === existing.weight &&
+        Math.abs(v.delta - medianDelta) < Math.abs(existing.delta - medianDelta))
+    ) {
+      byBIdx.set(v.bIdx, v)
+    }
   }
-  return lo
+
+  let uniqueVotes = Array.from(byBIdx.values()).sort((a, b) => a.bIdx - b.bIdx)
+
+  // Trim discontinuous stray edge votes without cutting off smooth delta drift
+  if (uniqueVotes.length >= 6) {
+    let startTrim = 0
+    const maxLeadTrim = Math.min(3, uniqueVotes.length - 4)
+    for (let k = maxLeadTrim; k >= 1; k--) {
+      const deltaGap = Math.abs(uniqueVotes[k].delta - uniqueVotes[k - 1].delta)
+      const posGap = uniqueVotes[k].bIdx - uniqueVotes[k - 1].bIdx
+      const audioGap = uniqueVotes[k].audioIdx - uniqueVotes[k - 1].audioIdx
+      if (deltaGap >= 10 || (k === 1 && posGap > 60 && audioGap > 60)) {
+        startTrim = k
+        break
+      }
+    }
+
+    let endTrim = uniqueVotes.length
+    const maxTrailTrim = Math.min(3, endTrim - startTrim - 4)
+    for (let k = 1; k <= maxTrailTrim; k++) {
+      const idx = endTrim - k
+      const deltaGap = Math.abs(uniqueVotes[idx].delta - uniqueVotes[idx - 1].delta)
+      const posGap = uniqueVotes[idx].bIdx - uniqueVotes[idx - 1].bIdx
+      const audioGap = uniqueVotes[idx].audioIdx - uniqueVotes[idx - 1].audioIdx
+      if (deltaGap >= 10 || (k === 1 && posGap > 60 && audioGap > 60)) {
+        endTrim = idx
+        break
+      }
+    }
+
+    if (startTrim > 0 || endTrim < uniqueVotes.length) {
+      uniqueVotes = uniqueVotes.slice(startTrim, endTrim)
+    }
+  }
+
+  // Trim leading overlap into the previous page when the cluster body lies cleanly after it
+  if (prevEndAudioIdx >= 0 && uniqueVotes.length >= 4 && uniqueVotes[0].audioIdx <= prevEndAudioIdx) {
+    let firstAfterPrev = 0
+    while (
+      firstAfterPrev < uniqueVotes.length &&
+      uniqueVotes[firstAfterPrev].audioIdx <= prevEndAudioIdx
+    ) {
+      firstAfterPrev++
+    }
+    if (
+      firstAfterPrev > 0 &&
+      uniqueVotes.length - firstAfterPrev >= Math.max(3, Math.ceil(uniqueVotes.length * 0.7))
+    ) {
+      uniqueVotes = uniqueVotes.slice(firstAfterPrev)
+    }
+  }
+
+  let matchedBodyTokens = 0
+  let coveredEnd = -1
+  let totalWeight = 0
+  let bestGlobalFreq = Infinity
+  let minAudioIdx = Infinity
+  let maxAudioIdx = -1
+
+  for (const v of uniqueVotes) {
+    const start = v.bIdx
+    const end = v.bIdx + nGram - 1
+    if (start > coveredEnd) {
+      matchedBodyTokens += nGram
+    } else if (end > coveredEnd) {
+      matchedBodyTokens += end - coveredEnd
+    }
+    if (end > coveredEnd) coveredEnd = end
+
+    totalWeight += v.weight
+    if (v.globalFreq < bestGlobalFreq) bestGlobalFreq = v.globalFreq
+    if (v.audioIdx < minAudioIdx) minAudioIdx = v.audioIdx
+    const audioEnd = v.audioIdx + nGram - 1
+    if (audioEnd > maxAudioIdx) maxAudioIdx = audioEnd
+  }
+
+  const trimmedDeltas = uniqueVotes.map((v) => v.delta).sort((a, b) => a - b)
+  const finalMedianDelta = trimmedDeltas[trimmedDeltas.length >> 1]
+
+  return {
+    nGram,
+    matchedBodyTokens,
+    totalWeight,
+    bestGlobalFreq,
+    minBIdx: uniqueVotes[0].bIdx,
+    maxBIdx: uniqueVotes[uniqueVotes.length - 1].bIdx,
+    minAudioIdx,
+    maxAudioIdx,
+    medianDelta: finalMedianDelta,
+  }
 }
 
-interface AnchorMatch {
-  /** Audio token index where the matched n-gram starts */
-  audioTokenIdx: number
-  /** Audio wordIndex at the start of the matched n-gram */
-  wordIndex: number
-  /** Estimated page start audioTokenIdx (never below minSearch) */
-  estimatedStartAudioIdx: number
-  /** Estimated page start wordIndex */
-  estimatedStartWordIndex: number
-  /** Matched position in `seq` */
-  seqOffset: number
-  /** Index in original `pageTokens` where anchor starts */
-  origTokenIndex: number
-  /** Match strength: 4 (4-gram), 3 (3-gram), 2 (2-gram), 1 (density) */
-  strength: number
+function clusterVotesByDelta(
+  votes: Vote[],
+  nGram: number,
+  bodyLen: number,
+  prevEndAudioIdx: number
+): AnchorCluster[] {
+  if (votes.length === 0) return []
+
+  const sorted = [...votes].sort((a, b) => a.delta - b.delta || a.bIdx - b.bIdx)
+  const gapThreshold = 20
+  const maxSpan = Math.max(44, Math.min(84, Math.round(bodyLen * 0.14)))
+
+  const components: Vote[][] = []
+  let current: Vote[] = [sorted[0]]
+  for (let i = 1; i < sorted.length; i++) {
+    if (sorted[i].delta - sorted[i - 1].delta <= gapThreshold) {
+      current.push(sorted[i])
+    } else {
+      components.push(current)
+      current = [sorted[i]]
+    }
+  }
+  components.push(current)
+
+  const clusters: AnchorCluster[] = []
+  for (const comp of components) {
+    const span = comp[comp.length - 1].delta - comp[0].delta
+    if (span <= maxSpan) {
+      clusters.push(summarizeClusterVotes(comp, nGram, prevEndAudioIdx))
+    } else {
+      let bestStart = 0
+      let bestEnd = 0
+      let bestScore = -1
+      let right = 0
+      let winWeight = 0
+      for (let left = 0; left < comp.length; left++) {
+        while (right < comp.length && comp[right].delta - comp[left].delta <= maxSpan) {
+          winWeight += comp[right].weight
+          right++
+        }
+        if (winWeight > bestScore) {
+          bestScore = winWeight
+          bestStart = left
+          bestEnd = right
+        }
+        winWeight -= comp[left].weight
+      }
+      if (bestEnd > bestStart) {
+        clusters.push(summarizeClusterVotes(comp.slice(bestStart, bestEnd), nGram, prevEndAudioIdx))
+      }
+    }
+  }
+
+  return clusters
 }
 
-function findNgramAnchor(
+function collectClustersForNgram(
+  bodySeq: CollapsedToken[],
+  ngramIndex: AudioNgramIndex,
+  nGram: 4 | 3 | 2,
+  minAudioIdx: number,
+  maxAudioIdx: number,
+  prevEndAudioIdx: number
+): AnchorCluster[] {
+  const bodyLen = bodySeq.length
+  if (bodyLen < nGram || minAudioIdx > maxAudioIdx) return []
+
+  const map =
+    nGram === 4
+      ? ngramIndex.index4
+      : nGram === 3
+        ? ngramIndex.getIndex3()
+        : ngramIndex.getIndex2()
+  const maxGlobalFreq = nGram === 4 ? 20 : nGram === 3 ? 12 : 4
+  const maxWindowHits = nGram === 4 ? 4 : nGram === 3 ? 3 : 1
+  const maxHitStart = maxAudioIdx - (nGram - 1)
+  if (maxHitStart < minAudioIdx) return []
+
+  const votes: Vote[] = []
+
+  for (let bIdx = 0; bIdx <= bodyLen - nGram; bIdx++) {
+    let key: string
+    if (nGram === 4) {
+      const t0 = bodySeq[bIdx].norm
+      const t1 = bodySeq[bIdx + 1].norm
+      const t2 = bodySeq[bIdx + 2].norm
+      const t3 = bodySeq[bIdx + 3].norm
+      if (!t0 || !t1 || !t2 || !t3) continue
+      key = `${t0}|${t1}|${t2}|${t3}`
+    } else if (nGram === 3) {
+      const t0 = bodySeq[bIdx].norm
+      const t1 = bodySeq[bIdx + 1].norm
+      const t2 = bodySeq[bIdx + 2].norm
+      if (!t0 || !t1 || !t2) continue
+      key = `${t0}|${t1}|${t2}`
+    } else {
+      const t0 = bodySeq[bIdx].norm
+      const t1 = bodySeq[bIdx + 1].norm
+      if (t0.length < 4 || t1.length < 4) continue
+      key = `${t0}|${t1}`
+    }
+
+    const posting = map.get(key)
+    if (posting === undefined) continue
+
+    if (typeof posting === 'number') {
+      if (posting < minAudioIdx || posting > maxHitStart) continue
+      const weight = nGram === 4 ? 4.0 : nGram === 3 ? 2.2 : 1.5
+      votes.push({
+        bIdx,
+        audioIdx: posting,
+        delta: posting - bIdx,
+        weight,
+        globalFreq: 1,
+      })
+    } else {
+      const globalFreq = posting.length
+      if (globalFreq > maxGlobalFreq) continue
+      const lo = lowerBound(posting, minAudioIdx)
+      if (lo >= globalFreq || posting[lo] > maxHitStart) continue
+      const hi = lowerBound(posting, maxHitStart + 1)
+      const windowHits = hi - lo
+      if (windowHits <= 0 || windowHits > maxWindowHits) continue
+
+      const weight =
+        nGram === 4
+          ? globalFreq <= 3
+            ? 2.5
+            : windowHits === 1
+              ? 1.5
+              : 0.8
+          : nGram === 3
+            ? globalFreq <= 3
+              ? 1.4
+              : 0.8
+            : 0.9
+
+      for (let k = lo; k < hi; k++) {
+        const audioIdx = posting[k]
+        votes.push({
+          bIdx,
+          audioIdx,
+          delta: audioIdx - bIdx,
+          weight,
+          globalFreq,
+        })
+      }
+    }
+  }
+
+  return clusterVotesByDelta(votes, nGram, bodyLen, prevEndAudioIdx)
+}
+
+function isClusterValid(
+  cluster: AnchorCluster,
+  bodyLen: number,
+  distanceFromExpected: number
+): boolean {
+  const { nGram, matchedBodyTokens, totalWeight, bestGlobalFreq } = cluster
+
+  if (nGram === 4) {
+    if (distanceFromExpected <= 1500) {
+      const minTokens = Math.min(10, Math.max(4, Math.ceil(bodyLen * 0.05)))
+      return matchedBodyTokens >= minTokens
+    }
+    if (distanceFromExpected <= 6000) {
+      const minTokens = Math.min(18, Math.max(6, Math.ceil(bodyLen * 0.12)))
+      return matchedBodyTokens >= minTokens && totalWeight >= 8
+    }
+    const minTokens = Math.min(30, Math.max(10, Math.ceil(bodyLen * 0.25)))
+    return matchedBodyTokens >= minTokens && totalWeight >= 16
+  }
+
+  if (nGram === 3) {
+    if (distanceFromExpected > 4500) return false
+    const minTokens = Math.min(9, Math.max(3, Math.ceil(bodyLen * 0.2)))
+    if (distanceFromExpected <= 1500) {
+      return matchedBodyTokens >= minTokens && (bestGlobalFreq <= 3 || matchedBodyTokens >= 6)
+    }
+    return matchedBodyTokens >= Math.max(minTokens, 9) && totalWeight >= 8
+  }
+
+  // nGram === 2: only for short pages near expected position
+  if (bodyLen > 30 || distanceFromExpected > 1200) return false
+  const minTokens = Math.min(4, Math.max(2, Math.ceil(bodyLen * 0.3)))
+  return matchedBodyTokens >= minTokens && bestGlobalFreq <= 3
+}
+
+function scoreCluster(cluster: AnchorCluster, distanceFromExpected: number): number {
+  const nGramBonus = cluster.nGram === 4 ? 1.0 : cluster.nGram === 3 ? 0.65 : 0.4
+  return (
+    ((cluster.totalWeight + cluster.matchedBodyTokens * 1.5) * nGramBonus) /
+    (1 + distanceFromExpected / 1200)
+  )
+}
+
+function findAnchorCandidateInSequence(
   seq: CollapsedToken[],
-  prepared: PreparedAudioIndex,
-  minSearch: number,
-  maxSearch: number,
-  n: 4 | 3 | 2
-): AnchorMatch | null {
-  const { audioTokens, indexByNorm } = prepared
-  if (seq.length < n || audioTokens.length < n || minSearch >= maxSearch) return null
+  ngramIndex: AudioNgramIndex,
+  minAudioIdx: number,
+  maxAudioIdx: number,
+  expectedNextAudioIdx: number,
+  prevEndAudioIdx: number,
+  unanchoredStreak: number
+): PageAnchorCandidate | null {
+  const bodySeq = seq.filter((t) => !t.isChrome && t.norm.length > 0)
+  const bodyLen = bodySeq.length
+  if (bodyLen < 2 || minAudioIdx > maxAudioIdx) return null
 
-  const maxOffset = seq.length - n
-  // Dense scan in the first 80 tokens, then step 2 across the rest of the page so we never
-  // miss an anchor after a long table, heading, or un-narrated sidebar.
-  for (let pOffset = 0; pOffset <= maxOffset; pOffset += pOffset < 80 ? 1 : 2) {
-    if (n === 2) {
-      if (seq[pOffset].norm.length < 4 || seq[pOffset + 1].norm.length < 4) continue
+  const leadingChromeCount = seq.findIndex((t) => !t.isChrome)
+  const safeLeadingChrome = leadingChromeCount >= 0 ? leadingChromeCount : 0
+
+  // Pass A: 4-grams
+  let allClusters = collectClustersForNgram(
+    bodySeq,
+    ngramIndex,
+    4,
+    minAudioIdx,
+    maxAudioIdx,
+    prevEndAudioIdx
+  )
+
+  const pickBest = (clusters: AnchorCluster[]): { best: AnchorCluster; score: number } | null => {
+    let best: AnchorCluster | null = null
+    let bestScore = -1
+    for (const c of clusters) {
+      const approxStart = Math.max(minAudioIdx, c.minAudioIdx - Math.min(c.minBIdx, 15))
+      const forwardDist = Math.max(0, approxStart - expectedNextAudioIdx)
+      if (!isClusterValid(c, bodyLen, forwardDist)) continue
+      const effectiveDist =
+        approxStart >= expectedNextAudioIdx
+          ? approxStart - expectedNextAudioIdx
+          : (expectedNextAudioIdx - approxStart) * 4
+      const s = scoreCluster(c, effectiveDist)
+      if (s > bestScore) {
+        bestScore = s
+        best = c
+      }
     }
+    return best ? { best, score: bestScore } : null
+  }
 
-    // Pick the rarest token in this n-gram to make lookup near-O(1)
-    let rarestPos = 0
-    let rarestList: number[] | undefined
-    let valid = true
-    for (let k = 0; k < n; k++) {
-      const norm = seq[pOffset + k].norm
-      if (!norm) {
-        valid = false
+  let picked = pickBest(allClusters)
+
+  // Pass B: 3-gram fallback if 4-grams did not yield a valid cluster
+  if (!picked) {
+    const clusters3 = collectClustersForNgram(
+      bodySeq,
+      ngramIndex,
+      3,
+      minAudioIdx,
+      Math.min(maxAudioIdx, expectedNextAudioIdx + 4500 + bodyLen),
+      prevEndAudioIdx
+    )
+    picked = pickBest(clusters3)
+    if (picked) {
+      allClusters = clusters3
+    }
+  }
+
+  // Pass C: Distinctive 2-gram fallback for short pages near expected position
+  if (!picked && bodyLen <= 30) {
+    const clusters2 = collectClustersForNgram(
+      bodySeq,
+      ngramIndex,
+      2,
+      minAudioIdx,
+      Math.min(maxAudioIdx, expectedNextAudioIdx + 1200 + bodyLen),
+      prevEndAudioIdx
+    )
+    picked = pickBest(clusters2)
+    if (picked) {
+      allClusters = clusters2
+    }
+  }
+
+  if (!picked) return null
+
+  const best = picked.best
+
+  // Detect leading reordered block (e.g., top-of-page diagram/table read at end of page in audio)
+  let reorderedLeadingTokens = 0
+  for (const other of allClusters) {
+    if (other === best) continue
+    if (
+      other.matchedBodyTokens >= 4 &&
+      other.minAudioIdx > best.maxAudioIdx &&
+      other.maxBIdx < best.minBIdx
+    ) {
+      reorderedLeadingTokens += other.matchedBodyTokens
+    }
+  }
+
+  const unclaimedLeading = Math.max(0, best.minBIdx - reorderedLeadingTokens)
+  const maxBackProject = Math.min(unclaimedLeading, unanchoredStreak === 0 ? 15 : 10)
+  const rawProjectedStart = Math.max(minAudioIdx, best.minAudioIdx - maxBackProject)
+
+  let anchorAudioIdx: number
+  if (prevEndAudioIdx >= 0 && best.minAudioIdx >= prevEndAudioIdx) {
+    const afterPrev = Math.max(minAudioIdx, prevEndAudioIdx + 1)
+    const gapToCluster = best.minAudioIdx - afterPrev
+    if (
+      unanchoredStreak === 0 &&
+      gapToCluster >= 0 &&
+      gapToCluster <= safeLeadingChrome + Math.min(unclaimedLeading, 40) + 10
+    ) {
+      anchorAudioIdx = afterPrev
+    } else {
+      anchorAudioIdx = Math.min(best.minAudioIdx, Math.max(afterPrev, rawProjectedStart))
+    }
+  } else {
+    anchorAudioIdx = Math.max(minAudioIdx, rawProjectedStart)
+  }
+
+  // Include valid reordered page blocks spoken immediately before main body (e.g., bottom CIP box read first)
+  for (const other of allClusters) {
+    if (other === best) continue
+    if (
+      other.matchedBodyTokens >= 10 &&
+      other.minAudioIdx >= minAudioIdx &&
+      (prevEndAudioIdx < 0 || other.minAudioIdx > prevEndAudioIdx) &&
+      other.maxAudioIdx < anchorAudioIdx &&
+      anchorAudioIdx - other.maxAudioIdx <= 40 &&
+      other.minBIdx >= best.maxBIdx - 30
+    ) {
+      anchorAudioIdx = other.minAudioIdx
+    }
+  }
+
+  anchorAudioIdx = Math.max(
+    minAudioIdx,
+    Math.min(ngramIndex.audioTokens.length - 1, anchorAudioIdx)
+  )
+
+  // Compute robust endAudioIdx, extending only for a genuine leading reordered block
+  let endAudioIdx = best.maxAudioIdx
+  if (best.minBIdx >= 8) {
+    for (const other of allClusters) {
+      if (other === best) continue
+      if (
+        other.matchedBodyTokens >= 10 &&
+        other.minBIdx < best.minBIdx &&
+        other.maxBIdx <= best.minBIdx + 10 &&
+        other.minAudioIdx > best.maxAudioIdx &&
+        other.minAudioIdx - best.maxAudioIdx <= 25 &&
+        other.maxAudioIdx - other.minAudioIdx <= best.minBIdx + 25
+      ) {
+        if (other.maxAudioIdx > endAudioIdx) {
+          endAudioIdx = other.maxAudioIdx
+        }
+      }
+    }
+  }
+  endAudioIdx = Math.max(
+    anchorAudioIdx,
+    Math.min(ngramIndex.audioTokens.length - 1, endAudioIdx)
+  )
+
+  return {
+    anchorAudioIdx,
+    endAudioIdx,
+    cluster: best,
+    bodyLen,
+  }
+}
+
+function findPageAnchorCandidate(
+  collapsedSeq: CollapsedToken[],
+  rawSeq: CollapsedToken[],
+  ngramIndex: AudioNgramIndex,
+  minAudioIdx: number,
+  maxAudioIdx: number,
+  expectedNextAudioIdx: number,
+  prevEndAudioIdx: number,
+  unanchoredStreak: number
+): PageAnchorCandidate | null {
+  const collapsedCand = findAnchorCandidateInSequence(
+    collapsedSeq,
+    ngramIndex,
+    minAudioIdx,
+    maxAudioIdx,
+    expectedNextAudioIdx,
+    prevEndAudioIdx,
+    unanchoredStreak
+  )
+
+  if (collapsedSeq.length === rawSeq.length) {
+    return collapsedCand
+  }
+
+  const rawCand = findAnchorCandidateInSequence(
+    rawSeq,
+    ngramIndex,
+    minAudioIdx,
+    maxAudioIdx,
+    expectedNextAudioIdx,
+    prevEndAudioIdx,
+    unanchoredStreak
+  )
+
+  if (!collapsedCand) return rawCand
+  if (!rawCand) return collapsedCand
+
+  const collapsedDist =
+    collapsedCand.anchorAudioIdx >= expectedNextAudioIdx
+      ? collapsedCand.anchorAudioIdx - expectedNextAudioIdx
+      : (expectedNextAudioIdx - collapsedCand.anchorAudioIdx) * 4
+  const rawDist =
+    rawCand.anchorAudioIdx >= expectedNextAudioIdx
+      ? rawCand.anchorAudioIdx - expectedNextAudioIdx
+      : (expectedNextAudioIdx - rawCand.anchorAudioIdx) * 4
+  return scoreCluster(rawCand.cluster, rawDist) > scoreCluster(collapsedCand.cluster, collapsedDist)
+    ? rawCand
+    : collapsedCand
+}
+
+/**
+ * Matches a page's audio token slice to PDF token boxes with local sliding window
+ * plus fast 2/3-gram local anchor resync to recover cleanly across reordered blocks,
+ * stripped running headers, or partial-page audio.
+ */
+function matchPageTokensToAudio(
+  tokens: PageTokenBox[],
+  chromeMask: boolean[],
+  words: WordTiming[],
+  startWordIndex: number,
+  endWordIndex: number
+): WordPosition[] {
+  const tokenCount = tokens.length
+  if (tokenCount === 0 || startWordIndex < 0 || endWordIndex < startWordIndex) {
+    return []
+  }
+
+  const pageAudio: Array<{ norm: string; wordIndex: number }> = []
+  const safeEnd = Math.min(words.length - 1, endWordIndex)
+  for (let wIdx = startWordIndex; wIdx <= safeEnd; wIdx++) {
+    const parts = words[wIdx].p.split(/\s+/).filter(Boolean)
+    for (const part of parts) {
+      const norm = normalizeToken(part)
+      if (norm) {
+        pageAudio.push({ norm, wordIndex: wIdx })
+      }
+    }
+  }
+  if (pageAudio.length === 0) return []
+
+  const hyphenJoinNorm = new Array<string | null>(tokenCount).fill(null)
+  for (let t = 0; t < tokenCount - 1; t++) {
+    if (isLineBreakHyphenPair(tokens[t], tokens[t + 1])) {
+      const joined = normalizeToken(tokens[t].text.slice(0, -1) + tokens[t + 1].text)
+      if (joined) hyphenJoinNorm[t] = joined
+    }
+  }
+
+  const page2Gram = new Map<string, number[]>()
+  const add2Gram = (k: string, t: number) => {
+    let arr = page2Gram.get(k)
+    if (!arr) {
+      arr = []
+      page2Gram.set(k, arr)
+    }
+    arr.push(t)
+  }
+
+  for (let t = 0; t < tokenCount - 1; t++) {
+    const n0 = tokens[t].norm
+    const n1 = tokens[t + 1].norm
+    if (n0 && n1) {
+      add2Gram(`${n0}|${n1}`, t)
+    }
+    const j0 = hyphenJoinNorm[t]
+    if (j0 && t + 2 < tokenCount && tokens[t + 2].norm) {
+      add2Gram(`${j0}|${tokens[t + 2].norm}`, t)
+    }
+    if (n0 && t + 1 < tokenCount - 1 && hyphenJoinNorm[t + 1]) {
+      add2Gram(`${n0}|${hyphenJoinNorm[t + 1]}`, t)
+    }
+  }
+
+  const tokenToWordIndex = new Map<number, number>()
+
+  const measureForwardRun = (aIdx: number, tStart: number, maxSteps: number): number => {
+    let matched = 0
+    let t = tStart
+    let a = aIdx
+    while (matched < maxSteps && a < pageAudio.length && t < tokenCount) {
+      if (tokenToWordIndex.has(t)) break
+      const audioNorm = pageAudio[a].norm
+      if (tokens[t].norm === audioNorm) {
+        matched++
+        t += 1
+        a += 1
+      } else if (
+        hyphenJoinNorm[t] === audioNorm &&
+        t + 1 < tokenCount &&
+        !tokenToWordIndex.has(t + 1)
+      ) {
+        matched++
+        t += 2
+        a += 1
+      } else {
         break
       }
-      const list = indexByNorm.get(norm)
-      if (!list || list.length === 0) {
-        valid = false
-        break
+    }
+    return matched
+  }
+
+  const tryResync = (aIdx: number, currentCursor: number, allowWide: boolean): number => {
+    if (aIdx + 1 >= pageAudio.length) return -1
+    const n0 = pageAudio[aIdx].norm
+    const n1 = pageAudio[aIdx + 1].norm
+    const candidates = page2Gram.get(`${n0}|${n1}`)
+    if (!candidates || candidates.length === 0) return -1
+
+    let bestT = -1
+    let bestRun = 0
+    let bestPenalty = Infinity
+
+    for (const t of candidates) {
+      if (tokenToWordIndex.has(t)) continue
+      const step0 = tokens[t].norm === n0 ? 1 : hyphenJoinNorm[t] === n0 ? 2 : 0
+      if (step0 === 0) continue
+      if (step0 === 2 && tokenToWordIndex.has(t + 1)) continue
+
+      const isForward = t >= currentCursor
+      const dist = Math.abs(t - currentCursor)
+      if (!allowWide && (!isForward || dist > 60)) continue
+
+      const run = measureForwardRun(aIdx, t, 4)
+      if (run < 2) continue
+
+      if (!isForward || dist > 60) {
+        const isUniqueDistinctive = candidates.length === 1 && n0.length >= 4 && n1.length >= 4
+        if (run < 3 && !isUniqueDistinctive) continue
+      } else if (run === 2 && candidates.length > 1 && n0.length < 4 && n1.length < 4) {
+        continue
       }
-      if (!rarestList || list.length < rarestList.length) {
-        rarestList = list
-        rarestPos = k
+
+      const penalty = dist + (isForward ? 0 : 120)
+      if (run > bestRun || (run === bestRun && penalty < bestPenalty)) {
+        bestRun = run
+        bestPenalty = penalty
+        bestT = t
       }
     }
-    if (!valid || !rarestList) continue
 
-    const searchFrom = minSearch + rarestPos
-    const searchTo = maxSearch - (n - 1 - rarestPos)
-    const startIdx = lowerBound(rarestList, searchFrom)
+    return bestT
+  }
 
-    for (let r = startIdx; r < rarestList.length; r++) {
-      const pos = rarestList[r]
-      if (pos >= searchTo) break
-      const candidateStart = pos - rarestPos
-      if (candidateStart < minSearch || candidateStart + n > maxSearch) continue
+  let tokenCursor = 0
 
-      let allMatch = true
-      for (let k = 0; k < n; k++) {
-        if (audioTokens[candidateStart + k].norm !== seq[pOffset + k].norm) {
-          allMatch = false
+  let initialLocalHit = false
+  const probeLimit = Math.min(16, tokenCount)
+  for (let a = 0; a < Math.min(4, pageAudio.length) && !initialLocalHit; a++) {
+    const an = pageAudio[a].norm
+    for (let t = 0; t < probeLimit; t++) {
+      if (tokens[t].norm === an || hyphenJoinNorm[t] === an) {
+        initialLocalHit = true
+        break
+      }
+    }
+  }
+  if (!initialLocalHit) {
+    for (let a = 0; a < Math.min(8, pageAudio.length - 1); a++) {
+      const snapped = tryResync(a, 0, true)
+      if (snapped >= 0) {
+        tokenCursor = snapped
+        break
+      }
+    }
+  }
+
+  let consecutiveMisses = 0
+
+  for (let a = 0; a < pageAudio.length; a++) {
+    const { norm: normPart, wordIndex: wIdx } = pageAudio[a]
+
+    let matchedIdx = -1
+    let matchedSpan = 1
+    const searchStart = Math.max(0, tokenCursor - 2)
+    const searchEnd = Math.min(tokenCount, tokenCursor + 16)
+
+    // Pass 1: Exact match (including joined line-break hyphenation pairs)
+    for (let t = searchStart; t < searchEnd; t++) {
+      if (tokenToWordIndex.has(t)) continue
+      if (tokens[t].norm === normPart) {
+        matchedIdx = t
+        matchedSpan = 1
+        break
+      }
+      if (
+        hyphenJoinNorm[t] === normPart &&
+        t + 1 < tokenCount &&
+        !tokenToWordIndex.has(t + 1)
+      ) {
+        matchedIdx = t
+        matchedSpan = 2
+        break
+      }
+    }
+
+    // Pass 2: Safe partial match for longer words (>= 5 chars)
+    if (matchedIdx < 0) {
+      for (let t = searchStart; t < searchEnd; t++) {
+        if (tokenToWordIndex.has(t)) continue
+        const jNorm = hyphenJoinNorm[t]
+        if (
+          jNorm &&
+          t + 1 < tokenCount &&
+          !tokenToWordIndex.has(t + 1) &&
+          isTokenMatch(jNorm, normPart)
+        ) {
+          matchedIdx = t
+          matchedSpan = 2
+          break
+        }
+        if (isTokenMatch(tokens[t].norm, normPart)) {
+          matchedIdx = t
+          matchedSpan = 1
           break
         }
       }
+    }
 
-      if (allMatch) {
-        const estAudioIdx = Math.max(minSearch, candidateStart - pOffset)
-        return {
-          audioTokenIdx: candidateStart,
-          wordIndex: audioTokens[candidateStart].wordIndex,
-          estimatedStartAudioIdx: estAudioIdx,
-          estimatedStartWordIndex: audioTokens[estAudioIdx].wordIndex,
-          seqOffset: pOffset,
-          origTokenIndex: seq[pOffset].origIndex,
-          strength: n,
+    // Pass 3: Local anchor resync on persistent misses
+    if (matchedIdx < 0) {
+      consecutiveMisses++
+      if (consecutiveMisses >= 2) {
+        const resyncT = tryResync(a, tokenCursor, true)
+        if (resyncT >= 0) {
+          matchedIdx = resyncT
+          matchedSpan = tokens[resyncT].norm === normPart ? 1 : 2
         }
       }
     }
-  }
 
-  return null
-}
-
-/**
- * Fallback density matcher for short or noisy pages (e.g., where numbers were spoken
- * in full by TTS or OCR differed slightly on adjacent words).
- */
-function findDensityAnchor(
-  seq: CollapsedToken[],
-  prepared: PreparedAudioIndex,
-  minSearch: number,
-  maxSearch: number
-): AnchorMatch | null {
-  const { audioTokens, indexByNorm } = prepared
-  if (seq.length < 3 || audioTokens.length === 0 || minSearch >= maxSearch) return null
-
-  // Select up to 24 distinctive tokens from the page
-  const distinctive: { norm: string; seqIdx: number; origIndex: number }[] = []
-  const seenNorm = new Set<string>()
-  const maxFreq = Math.max(25, Math.floor(audioTokens.length * 0.008))
-
-  for (let i = 0; i < seq.length && distinctive.length < 24; i++) {
-    const norm = seq[i].norm
-    if (norm.length < 4 || seenNorm.has(norm)) continue
-    const list = indexByNorm.get(norm)
-    if (!list || list.length === 0 || list.length > maxFreq) continue
-    seenNorm.add(norm)
-    distinctive.push({ norm, seqIdx: i, origIndex: seq[i].origIndex })
-  }
-
-  if (distinctive.length < 3) return null
-
-  const bucketSize = Math.max(40, Math.min(260, seq.length))
-  const bucketHits = new Map<
-    number,
-    { count: number; earliestAudioIdx: number; earliestSeqIdx: number; earliestOrigIndex: number }
-  >()
-
-  for (const item of distinctive) {
-    const list = indexByNorm.get(item.norm)
-    if (!list) continue
-    const startIdx = lowerBound(list, minSearch)
-    for (let r = startIdx; r < list.length; r++) {
-      const pos = list[r]
-      if (pos >= maxSearch) break
-      const bucket = Math.floor(pos / bucketSize)
-      for (const b of [bucket, bucket - 1]) {
-        if (b < 0) continue
-        const existing = bucketHits.get(b)
-        if (!existing) {
-          bucketHits.set(b, {
-            count: 1,
-            earliestAudioIdx: pos,
-            earliestSeqIdx: item.seqIdx,
-            earliestOrigIndex: item.origIndex,
-          })
-        } else {
-          existing.count++
-          if (pos < existing.earliestAudioIdx) {
-            existing.earliestAudioIdx = pos
-            existing.earliestSeqIdx = item.seqIdx
-            existing.earliestOrigIndex = item.origIndex
-          }
-        }
+    if (matchedIdx >= 0) {
+      tokenToWordIndex.set(matchedIdx, wIdx)
+      if (matchedSpan === 2 && matchedIdx + 1 < tokenCount) {
+        tokenToWordIndex.set(matchedIdx + 1, wIdx)
       }
+      tokenCursor = matchedIdx + matchedSpan
+      consecutiveMisses = 0
     }
-  }
-
-  const requiredHits = Math.max(3, Math.ceil(distinctive.length * 0.42))
-  let best: {
-    count: number
-    earliestAudioIdx: number
-    earliestSeqIdx: number
-    earliestOrigIndex: number
-  } | null = null
-
-  for (const hit of bucketHits.values()) {
-    if (hit.count < requiredHits) continue
-    if (
-      !best ||
-      hit.count > best.count ||
-      (hit.count === best.count && hit.earliestAudioIdx < best.earliestAudioIdx)
-    ) {
-      best = hit
-    }
-  }
-
-  if (!best) return null
-
-  const estAudioIdx = Math.max(minSearch, best.earliestAudioIdx - best.earliestSeqIdx)
-  return {
-    audioTokenIdx: best.earliestAudioIdx,
-    wordIndex: audioTokens[best.earliestAudioIdx].wordIndex,
-    estimatedStartAudioIdx: estAudioIdx,
-    estimatedStartWordIndex: audioTokens[estAudioIdx].wordIndex,
-    seqOffset: best.earliestSeqIdx,
-    origTokenIndex: best.earliestOrigIndex,
-    strength: 1,
-  }
-}
-
-function findPageAnchor(
-  pageTokens: PageTokenBox[],
-  prepared: PreparedAudioIndex,
-  minSearch: number,
-  maxLookahead: number
-): AnchorMatch | null {
-  if (pageTokens.length < 2 || prepared.audioTokens.length === 0) return null
-
-  const seq = buildAnchorSequence(pageTokens)
-  if (seq.length < 2) return null
-
-  const safeMin = Math.max(0, minSearch)
-  const localMax = Math.min(prepared.audioTokens.length, safeMin + maxLookahead)
-
-  const m4 = findNgramAnchor(seq, prepared, safeMin, localMax, 4)
-  if (m4) return m4
-
-  const m3 = findNgramAnchor(seq, prepared, safeMin, localMax, 3)
-  if (m3) return m3
-
-  const m2 = findNgramAnchor(seq, prepared, safeMin, localMax, 2)
-  if (m2) return m2
-
-  const density = findDensityAnchor(seq, prepared, safeMin, localMax)
-  if (density) return density
-
-  // Wide recovery pass (e.g., after a long un-narrated preface or chapter illustration block):
-  // require a strong 4-gram match to avoid false jumps.
-  if (localMax < prepared.audioTokens.length) {
-    const wideMax = Math.min(
-      prepared.audioTokens.length,
-      safeMin + Math.max(maxLookahead * 4, Math.ceil(prepared.audioTokens.length * 0.35))
-    )
-    const wide4 = findNgramAnchor(seq, prepared, localMax - 3, wideMax, 4)
-    if (wide4) return wide4
-  }
-
-  return null
-}
-
-/**
- * Aligns audio words in `[startWordIndex, endWordIndex]` to a page's PDF token boxes.
- * Includes hyphenated line-break matching, expanded lookahead on mismatches, and local
- * 2-gram re-anchoring so a footnote or expanded number never derails the rest of the page.
- */
-function alignWordsToPageTokens(
-  tokens: PageTokenBox[],
-  words: WordTiming[],
-  startWordIndex: number,
-  endWordIndex: number,
-  anchorHint?: { tokenIndex: number; wordIndex: number }
-): {
-  positions: WordPosition[]
-  matchedMinWord: number
-  matchedMaxWord: number
-  matchedCount: number
-} {
-  if (tokens.length === 0 || words.length === 0 || startWordIndex < 0) {
-    return { positions: [], matchedMinWord: -1, matchedMaxWord: -1, matchedCount: 0 }
-  }
-
-  const safeStart = Math.max(0, Math.min(words.length - 1, startWordIndex))
-  const safeEnd = Math.max(safeStart, Math.min(words.length - 1, endWordIndex))
-
-  const tokenToWordIndex = new Map<number, number>()
-  const runSegment = (
-    wFrom: number,
-    wTo: number,
-    tMin: number,
-    tMaxExclusive: number
-  ) => {
-    let tokenCursor = tMin
-    let consecutiveMisses = 0
-
-    for (let wIdx = wFrom; wIdx <= wTo; wIdx++) {
-      const audioWord = words[wIdx]
-      const parts = audioWord.p.split(/\s+/).filter(Boolean)
-
-      for (const part of parts) {
-        const normPart = normalizeToken(part)
-        if (!normPart) continue
-
-        const lookahead = consecutiveMisses >= 3 ? 28 : 14
-        const searchStart = Math.max(tMin, tokenCursor - 1)
-        const searchEnd = Math.min(tMaxExclusive, tokenCursor + lookahead)
-
-        let matchedIdx = -1
-        let matchedSpan = 1
-
-        // Pass 1: exact match (preferring non-edge-chrome tokens, with hyphenated pair support)
-        for (let t = searchStart; t < searchEnd; t++) {
-          if (tokenToWordIndex.has(t)) continue
-          if (tokens[t].isEdgeChrome && consecutiveMisses < 4) continue
-          if (tokens[t].norm === normPart) {
-            matchedIdx = t
-            matchedSpan = 1
-            break
-          }
-          if (
-            t + 1 < tMaxExclusive &&
-            !tokenToWordIndex.has(t + 1) &&
-            isLineBreakHyphenPair(tokens[t], tokens[t + 1])
-          ) {
-            const joinedNorm = normalizeToken(tokens[t].text.slice(0, -1) + tokens[t + 1].text)
-            if (joinedNorm === normPart) {
-              matchedIdx = t
-              matchedSpan = 2
-              break
-            }
-          }
-        }
-
-        // Pass 2: safe partial match for longer words (>= 5 chars)
-        if (matchedIdx < 0) {
-          for (let t = searchStart; t < searchEnd; t++) {
-            if (tokenToWordIndex.has(t)) continue
-            if (tokens[t].isEdgeChrome && consecutiveMisses < 4) continue
-            if (
-              t + 1 < tMaxExclusive &&
-              !tokenToWordIndex.has(t + 1) &&
-              isLineBreakHyphenPair(tokens[t], tokens[t + 1])
-            ) {
-              const joinedNorm = normalizeToken(tokens[t].text.slice(0, -1) + tokens[t + 1].text)
-              if (isTokenMatch(joinedNorm, normPart)) {
-                matchedIdx = t
-                matchedSpan = 2
-                break
-              }
-            }
-            if (isTokenMatch(tokens[t].norm, normPart)) {
-              matchedIdx = t
-              matchedSpan = 1
-              break
-            }
-          }
-        }
-
-        // Pass 3: local 2-gram re-anchor further down the page after sustained drift
-        if (matchedIdx < 0 && consecutiveMisses >= 5 && wIdx + 1 <= wTo) {
-          const nextWordNorm = normalizeToken(words[wIdx + 1].p.split(/\s+/)[0] ?? '')
-          if (normPart.length >= 3 && nextWordNorm.length >= 3) {
-            const reanchorEnd = Math.min(tMaxExclusive - 1, tokenCursor + 90)
-            for (let t = searchEnd; t < reanchorEnd; t++) {
-              if (tokenToWordIndex.has(t) || tokenToWordIndex.has(t + 1)) continue
-              if (tokens[t].norm === normPart && tokens[t + 1].norm === nextWordNorm) {
-                matchedIdx = t
-                matchedSpan = 1
-                break
-              }
-            }
-          }
-        }
-
-        if (matchedIdx >= 0) {
-          tokenToWordIndex.set(matchedIdx, wIdx)
-          if (matchedSpan === 2) {
-            tokenToWordIndex.set(matchedIdx + 1, wIdx)
-          }
-          tokenCursor = matchedIdx + matchedSpan
-          consecutiveMisses = 0
-        } else {
-          consecutiveMisses++
-        }
-      }
-    }
-  }
-
-  if (
-    anchorHint &&
-    anchorHint.tokenIndex > 0 &&
-    anchorHint.tokenIndex < tokens.length &&
-    anchorHint.wordIndex >= safeStart &&
-    anchorHint.wordIndex <= safeEnd
-  ) {
-    // Strictly isolate pre-anchor tokens from body tokens so words from the previous page
-    // cannot skip past the anchor and falsely match repeated words inside this page.
-    if (safeStart < anchorHint.wordIndex) {
-      runSegment(safeStart, anchorHint.wordIndex - 1, 0, anchorHint.tokenIndex)
-    }
-    runSegment(anchorHint.wordIndex, safeEnd, anchorHint.tokenIndex, tokens.length)
-  } else {
-    runSegment(safeStart, safeEnd, 0, tokens.length)
   }
 
   const matchedEntries = Array.from(tokenToWordIndex.entries()).sort((a, b) => a[0] - b[0])
   const positions: WordPosition[] = []
 
-  let matchedMinWord = -1
-  let matchedMaxWord = -1
+  if (matchedEntries.length === 0) {
+    return positions
+  }
 
-  if (matchedEntries.length > 0) {
-    matchedMinWord = Infinity
-    matchedMaxWord = -Infinity
-    for (let k = 0; k < matchedEntries.length; k++) {
-      const wIdx = matchedEntries[k][1]
-      if (wIdx < matchedMinWord) matchedMinWord = wIdx
-      if (wIdx > matchedMaxWord) matchedMaxWord = wIdx
+  let anchorPtr = 0
+  for (let t = 0; t < tokenCount; t++) {
+    while (anchorPtr < matchedEntries.length && matchedEntries[anchorPtr][0] < t) {
+      anchorPtr++
     }
 
-    let anchorPtr = 0
-    for (let t = 0; t < tokens.length; t++) {
-      while (anchorPtr < matchedEntries.length && matchedEntries[anchorPtr][0] < t) {
-        anchorPtr++
-      }
+    let resolvedWordIndex: number | null = null
+    const directMatch = tokenToWordIndex.get(t)
+    if (directMatch !== undefined) {
+      resolvedWordIndex = directMatch
+    } else {
+      const prevAnchor = anchorPtr > 0 ? matchedEntries[anchorPtr - 1] : null
+      const nextAnchor = anchorPtr < matchedEntries.length ? matchedEntries[anchorPtr] : null
+      const isChrome = chromeMask[t] ?? false
 
-      let resolvedWordIndex: number
-      const directMatch = tokenToWordIndex.get(t)
-      if (directMatch !== undefined) {
-        resolvedWordIndex = directMatch
-      } else {
-        const prevAnchor = anchorPtr > 0 ? matchedEntries[anchorPtr - 1] : null
-        const nextAnchor = anchorPtr < matchedEntries.length ? matchedEntries[anchorPtr] : null
-
-        if (prevAnchor && nextAnchor) {
-          const ratio = (t - prevAnchor[0]) / Math.max(1, nextAnchor[0] - prevAnchor[0])
-          resolvedWordIndex = Math.round(prevAnchor[1] + ratio * (nextAnchor[1] - prevAnchor[1]))
-        } else if (prevAnchor) {
+      if (prevAnchor && nextAnchor) {
+        if (prevAnchor[1] <= nextAnchor[1]) {
+          const tokenGap = nextAnchor[0] - prevAnchor[0]
+          const wordGap = nextAnchor[1] - prevAnchor[1]
+          if (
+            tokenGap <= 8 ||
+            (wordGap >= Math.floor(tokenGap * 0.4) && wordGap <= tokenGap * 4)
+          ) {
+            const ratio = (t - prevAnchor[0]) / Math.max(1, tokenGap)
+            resolvedWordIndex = Math.round(prevAnchor[1] + ratio * wordGap)
+          }
+        } else if (!isChrome) {
+          const distPrev = t - prevAnchor[0]
+          const distNext = nextAnchor[0] - t
+          if (Math.min(distPrev, distNext) <= 2) {
+            resolvedWordIndex = distPrev <= distNext ? prevAnchor[1] : nextAnchor[1]
+          }
+        }
+      } else if (prevAnchor) {
+        if (!isChrome && t - prevAnchor[0] <= 4) {
           resolvedWordIndex = prevAnchor[1]
-        } else {
-          resolvedWordIndex = nextAnchor![1]
+        }
+      } else if (nextAnchor) {
+        if (!isChrome && nextAnchor[0] - t <= 4) {
+          resolvedWordIndex = nextAnchor[1]
         }
       }
+    }
 
-      const box = tokens[t]
-      positions.push({
-        wordIndex: resolvedWordIndex,
-        text: box.text,
-        leftPercent: box.leftPercent,
-        topPercent: box.topPercent,
-        widthPercent: box.widthPercent,
-        heightPercent: box.heightPercent,
-      })
-    }
-  } else {
-    // Graceful proportional fallback strictly within [safeStart, safeEnd] so the page
-    // remains clickable/highlightable even if text matching failed on an OCR edge case.
-    const span = Math.max(0, safeEnd - safeStart)
-    for (let t = 0; t < tokens.length; t++) {
-      const ratio = tokens.length > 1 ? t / (tokens.length - 1) : 0
-      const box = tokens[t]
-      positions.push({
-        wordIndex: safeStart + Math.round(ratio * span),
-        text: box.text,
-        leftPercent: box.leftPercent,
-        topPercent: box.topPercent,
-        widthPercent: box.widthPercent,
-        heightPercent: box.heightPercent,
-      })
-    }
+    if (resolvedWordIndex === null) continue
+
+    const box = tokens[t]
+    positions.push({
+      wordIndex: resolvedWordIndex,
+      text: box.text,
+      leftPercent: box.leftPercent,
+      topPercent: box.topPercent,
+      widthPercent: box.widthPercent,
+      heightPercent: box.heightPercent,
+    })
   }
 
-  return {
-    positions,
-    matchedMinWord,
-    matchedMaxWord,
-    matchedCount: matchedEntries.length,
-  }
+  return positions
 }
 
 /**
  * Aligns all currently extracted PDF pages against the prepared audio word map.
- * Produces strictly monotonic, gap-free `pageRanges` for all text pages and exact
- * `WordPosition[]` overlays per page.
+ * Uses inverted n-gram delta consensus, running header/footer filtering, lookahead guards,
+ * strict monotonicity, and bounded tail capping so large books never skip or freeze pages.
  */
 export function alignPdfPagesToWords(
   extractedPages: ExtractedPdfPage[],
   prepared: PreparedAudioIndex,
   totalPdfPages: number
 ): PdfSyncResult {
-  const { words, audioTokens } = prepared
+  const { words, audioTokens, ngramIndex } = prepared
   const pageRanges: PageWordRange[] = []
   const pageWordPositions = new Map<number, WordPosition[]>()
 
@@ -978,7 +1502,6 @@ export function alignPdfPagesToWords(
     return { pageRanges, pageWordPositions }
   }
 
-  // Sort extracted pages by pageNumber
   const sortedExtracted = [...extractedPages].sort((a, b) => a.pageNumber - b.pageNumber)
 
   const pageData = sortedExtracted.map((p) => {
@@ -988,41 +1511,151 @@ export function alignPdfPagesToWords(
       pageNumber: p.pageNumber,
       tokens: sorted,
       isImageOnly: sorted.length < 3,
-      anchor: null as AnchorMatch | null,
-      startWordIndex: -1,
-      endWordIndex: -1,
+      anchorAudioIdx: -1,
+      endAudioIdx: -1,
+      anchorWordIndex: -1,
+      endMatchedWordIndex: -1,
+      hasOwnAnchor: false,
     }
   })
 
-  // Step 1: Mark running headers, footers, and isolated page numbers
-  markRunningHeadersAndFooters(pageData)
+  if (audioTokens.length === 0) {
+    for (const entry of pageData) {
+      pageRanges.push({
+        pageNumber: entry.pageNumber,
+        startWordIndex: -1,
+        endWordIndex: -1,
+        isImageOnly: entry.isImageOnly,
+        isAnchored: false,
+      })
+      pageWordPositions.set(entry.pageNumber, [])
+    }
+    return { pageRanges, pageWordPositions }
+  }
 
-  // Step 2: Sequential anchor discovery (strictly monotonic lower bound!)
-  const maxLookahead = Math.max(4500, Math.ceil(audioTokens.length * 0.1))
-  let lastAudioCursor = 0
-
-  for (let i = 0; i < pageData.length; i++) {
-    const entry = pageData[i]
-    if (entry.isImageOnly) continue
-
-    // Small tolerance (-8) only to allow slight boundary overlap while preventing
-    // retroactive matches from stealing words deep inside previous pages.
-    const minSearch = Math.max(0, lastAudioCursor - 8)
-    const match = findPageAnchor(entry.tokens, prepared, minSearch, maxLookahead)
-    if (match) {
-      entry.anchor = match
-      entry.startWordIndex = match.estimatedStartWordIndex
-      // Advance cursor to the actual matched n-gram position so the next page starts after it
-      lastAudioCursor = Math.max(lastAudioCursor, match.audioTokenIdx + 1)
+  // Step 1: Detect repetitive running headers/footers and standalone page numbers
+  const chromeMasks = detectRunningChromeByPage(pageData.map((p) => p.tokens))
+  for (let p = 0; p < pageData.length; p++) {
+    const mask = chromeMasks[p]
+    const tokens = pageData[p].tokens
+    for (let t = 0; t < tokens.length; t++) {
+      if (mask[t]) tokens[t].isEdgeChrome = true
     }
   }
 
-  // Step 3: Resolve initial [startWordIndex, endWordIndex] ranges for anchored pages
-  // and proportionally assign unanchored middle text pages (never falsely marking them as image-only).
-  const firstAnchoredIdx = pageData.findIndex((p) => p.anchor !== null)
+  // Step 2: Strictly monotonic multi-anchor discovery in audioTokens space
+  const collapsedSeqs = pageData.map((p, idx) => buildCollapsedSequence(p.tokens, chromeMasks[idx]))
+  const rawSeqs = pageData.map((p, idx) => buildRawSequence(p.tokens, chromeMasks[idx]))
 
-  if (firstAnchoredIdx === -1) {
-    // No anchor found at all (e.g., scanned PDF with OCR mismatch): distribute across text pages only
+  let hasAnchoredAny = false
+  let lastAnchoredPageNum = -1
+  let lastAnchorAudioIdx = -1
+  let lastEndAudioIdx = -1
+  let expectedNextAudioIdx = 0
+  let unanchoredStreak = 0
+
+  for (let i = 0; i < pageData.length; i++) {
+    const entry = pageData[i]
+    if (entry.tokens.length < 2) {
+      continue
+    }
+
+    const pageGap = hasAnchoredAny ? Math.max(0, entry.pageNumber - lastAnchoredPageNum - 1) : 0
+    const effectiveGap = Math.max(unanchoredStreak, pageGap)
+
+    const minAudioIdx = hasAnchoredAny
+      ? Math.max(lastAnchorAudioIdx + 1, lastEndAudioIdx - 25)
+      : 0
+    const baseWindow = hasAnchoredAny ? 4000 : 8000
+    const forwardWindow = Math.min(audioTokens.length, baseWindow + effectiveGap * 1800)
+    const maxAudioIdx = Math.min(
+      audioTokens.length - 1,
+      expectedNextAudioIdx + forwardWindow + entry.tokens.length
+    )
+
+    if (minAudioIdx > maxAudioIdx) {
+      unanchoredStreak++
+      continue
+    }
+
+    const candidate = findPageAnchorCandidate(
+      collapsedSeqs[i],
+      rawSeqs[i],
+      ngramIndex,
+      minAudioIdx,
+      maxAudioIdx,
+      expectedNextAudioIdx,
+      lastEndAudioIdx,
+      effectiveGap
+    )
+
+    if (!candidate) {
+      unanchoredStreak++
+      continue
+    }
+
+    // Lookahead guard against false forward jumps (large TOC/cross-reference jumps
+    // and shorter weak clusters that would skip over a much stronger subsequent page)
+    let rejectedByLookahead = false
+    const proposedJump = candidate.anchorAudioIdx - expectedNextAudioIdx
+    const candidateCoverage = candidate.cluster.matchedBodyTokens / Math.max(1, candidate.bodyLen)
+    const isWeakCandidate =
+      candidate.cluster.nGram < 4 ||
+      candidate.cluster.matchedBodyTokens < 20 ||
+      candidateCoverage < 0.25
+
+    if (proposedJump > 2500 || (isWeakCandidate && proposedJump > 15)) {
+      const peekMaxAudio = Math.min(candidate.anchorAudioIdx - 1, expectedNextAudioIdx + 2500)
+      if (peekMaxAudio > minAudioIdx) {
+        let checkedTextPages = 0
+        for (let q = i + 1; q < pageData.length && checkedTextPages < 4; q++) {
+          if (pageData[q].pageNumber - entry.pageNumber > 6) break
+          if (pageData[q].tokens.length < 10) continue
+          checkedTextPages++
+          const nextCand = findPageAnchorCandidate(
+            collapsedSeqs[q],
+            rawSeqs[q],
+            ngramIndex,
+            minAudioIdx,
+            Math.min(audioTokens.length - 1, peekMaxAudio + pageData[q].tokens.length),
+            expectedNextAudioIdx,
+            lastEndAudioIdx,
+            0
+          )
+          if (nextCand && nextCand.anchorAudioIdx < candidate.anchorAudioIdx) {
+            const isMuchStronger =
+              nextCand.cluster.matchedBodyTokens >=
+              Math.max(15, candidate.cluster.matchedBodyTokens * 2)
+            if (proposedJump > 2500 || isMuchStronger) {
+              rejectedByLookahead = true
+              break
+            }
+          }
+        }
+      }
+    }
+
+    if (rejectedByLookahead) {
+      unanchoredStreak++
+      continue
+    }
+
+    entry.anchorAudioIdx = candidate.anchorAudioIdx
+    entry.endAudioIdx = candidate.endAudioIdx
+    entry.anchorWordIndex = audioTokens[candidate.anchorAudioIdx].wordIndex
+    entry.endMatchedWordIndex = audioTokens[candidate.endAudioIdx].wordIndex
+    entry.hasOwnAnchor = true
+
+    hasAnchoredAny = true
+    lastAnchoredPageNum = entry.pageNumber
+    lastAnchorAudioIdx = candidate.anchorAudioIdx
+    lastEndAudioIdx = candidate.endAudioIdx
+    expectedNextAudioIdx = Math.min(audioTokens.length - 1, candidate.endAudioIdx + 1)
+    unanchoredStreak = 0
+  }
+
+  // Fallback when zero pages anchored (e.g., fully scanned PDF with severe OCR mismatch)
+  if (!hasAnchoredAny) {
     const textPages = pageData.filter((p) => !p.isImageOnly)
     const totalTokens = textPages.reduce((sum, p) => sum + p.tokens.length, 0)
     let wordCursor = 0
@@ -1043,7 +1676,7 @@ export function alignPdfPagesToWords(
       const start = Math.min(words.length - 1, wordCursor)
       const end = Math.min(words.length - 1, start + share - 1)
       wordCursor = end + 1
-      const aligned = alignWordsToPageTokens(entry.tokens, words, start, end)
+      const positions = matchPageTokensToAudio(entry.tokens, chromeMasks[i], words, start, end)
       pageRanges.push({
         pageNumber: entry.pageNumber,
         startWordIndex: start,
@@ -1051,154 +1684,102 @@ export function alignPdfPagesToWords(
         isImageOnly: false,
         isAnchored: false,
       })
-      pageWordPositions.set(entry.pageNumber, aligned.positions)
+      pageWordPositions.set(entry.pageNumber, positions)
     }
     return { pageRanges, pageWordPositions }
   }
 
-  // Establish preliminary bounds for anchored pages
-  for (let i = firstAnchoredIdx; i < pageData.length; i++) {
-    const entry = pageData[i]
-    if (!entry.anchor) continue
-
-    const start = entry.startWordIndex
-    let end = words.length - 1
-    for (let j = i + 1; j < pageData.length; j++) {
-      if (pageData[j].anchor && pageData[j].startWordIndex > start) {
-        end = pageData[j].startWordIndex - 1
-        break
+  // Step 3: Enforce strict monotonicity in wordIndex space (guards legacy collapsed multi-word entries)
+  let prevAnchorWordIdx = -1
+  for (let i = 0; i < pageData.length; i++) {
+    if (!pageData[i].hasOwnAnchor) continue
+    if (pageData[i].anchorWordIndex <= prevAnchorWordIdx) {
+      if (pageData[i].endMatchedWordIndex > prevAnchorWordIdx) {
+        pageData[i].anchorWordIndex = prevAnchorWordIdx + 1
+      } else {
+        pageData[i].hasOwnAnchor = false
+        pageData[i].anchorWordIndex = -1
+        pageData[i].endMatchedWordIndex = -1
+        continue
       }
     }
-    entry.endWordIndex = Math.max(start, end)
+    prevAnchorWordIdx = pageData[i].anchorWordIndex
   }
 
-  // Interpolate unanchored text pages that sit BETWEEN two anchored pages
-  for (let i = firstAnchoredIdx + 1; i < pageData.length; i++) {
-    if (pageData[i].isImageOnly || pageData[i].anchor) continue
+  // Step 4: Establish strictly non-overlapping page ranges and match individual word positions
+  const hasFullBook = pageData.length >= totalPdfPages
 
-    // Find run of unanchored text pages between prevAnchored and nextAnchored
-    let prevAnchoredIdx = -1
-    for (let j = i - 1; j >= firstAnchoredIdx; j--) {
-      if (pageData[j].anchor) {
-        prevAnchoredIdx = j
-        break
-      }
-    }
-    let nextAnchoredIdx = -1
-    for (let j = i + 1; j < pageData.length; j++) {
-      if (pageData[j].anchor) {
-        nextAnchoredIdx = j
-        break
-      }
-    }
-    if (prevAnchoredIdx < 0 || nextAnchoredIdx < 0) continue
-
-    const group: number[] = [prevAnchoredIdx]
-    for (let j = prevAnchoredIdx + 1; j < nextAnchoredIdx; j++) {
-      if (!pageData[j].isImageOnly) group.push(j)
-    }
-
-    const totalWordStart = pageData[prevAnchoredIdx].startWordIndex
-    const totalWordEnd = Math.max(totalWordStart, pageData[nextAnchoredIdx].startWordIndex - 1)
-    const spanWords = totalWordEnd - totalWordStart + 1
-    const totalGroupTokens = group.reduce((sum, idx) => sum + pageData[idx].tokens.length, 0)
-
-    if (spanWords >= group.length && totalGroupTokens > 0) {
-      let cursor = totalWordStart
-      for (let g = 0; g < group.length; g++) {
-        const idx = group[g]
-        const isLast = g === group.length - 1
-        const share = isLast
-          ? totalWordEnd - cursor + 1
-          : Math.max(1, Math.round((pageData[idx].tokens.length / totalGroupTokens) * spanWords))
-        const start = Math.min(totalWordEnd, cursor)
-        const end = isLast ? totalWordEnd : Math.min(totalWordEnd, start + share - 1)
-        pageData[idx].startWordIndex = start
-        pageData[idx].endWordIndex = Math.max(start, end)
-        cursor = pageData[idx].endWordIndex + 1
-      }
-    }
-
-    i = nextAnchoredIdx
-  }
-
-  // Step 4: Fine intra-page word alignment + range refinement from actual matched words
   for (let i = 0; i < pageData.length; i++) {
     const entry = pageData[i]
+    const pageNum = entry.pageNumber
 
-    if (entry.isImageOnly || entry.startWordIndex < 0) {
+    if (entry.isImageOnly || entry.tokens.length === 0 || !entry.hasOwnAnchor) {
       pageRanges.push({
-        pageNumber: entry.pageNumber,
+        pageNumber: pageNum,
         startWordIndex: -1,
         endWordIndex: -1,
         isImageOnly: entry.isImageOnly,
         isAnchored: false,
       })
-      pageWordPositions.set(entry.pageNumber, [])
+      pageWordPositions.set(pageNum, [])
       continue
     }
 
-    // Allow a small +10 word buffer at the tail of an anchored page during fine matching
-    // in case the next page's estimated start pulled slightly early.
-    const fineEnd = Math.min(words.length - 1, entry.endWordIndex + 10)
-    const aligned = alignWordsToPageTokens(
-      entry.tokens,
-      words,
-      entry.startWordIndex,
-      fineEnd,
-      entry.anchor
-        ? { tokenIndex: entry.anchor.origTokenIndex, wordIndex: entry.anchor.wordIndex }
-        : undefined
-    )
+    const startWordIndex = entry.anchorWordIndex
+    const endMatchedWordIndex = Math.max(startWordIndex, entry.endMatchedWordIndex)
+    const reasonableTail = Math.max(150, Math.round(entry.tokens.length * 1.25))
 
-    let refinedStart = entry.startWordIndex
-    let refinedEnd = entry.endWordIndex
-
-    if (aligned.matchedCount >= 2 && aligned.matchedMinWord >= 0 && aligned.matchedMaxWord >= 0) {
-      refinedStart = aligned.matchedMinWord
-      refinedEnd = Math.max(refinedStart, Math.min(aligned.matchedMaxWord, fineEnd))
+    let nextAnchoredIdx = -1
+    for (let j = i + 1; j < pageData.length; j++) {
+      if (pageData[j].hasOwnAnchor && pageData[j].anchorWordIndex > startWordIndex) {
+        nextAnchoredIdx = j
+        break
+      }
     }
+
+    let endWordIndex: number
+    if (nextAnchoredIdx >= 0) {
+      const untilNext = pageData[nextAnchoredIdx].anchorWordIndex - 1
+      const isImmediatelyNextPage =
+        nextAnchoredIdx === i + 1 && pageData[nextAnchoredIdx].pageNumber === pageNum + 1
+      if (isImmediatelyNextPage) {
+        // Immediately consecutive anchored page: partition seamlessly with zero gaps
+        endWordIndex = untilNext
+      } else {
+        // Followed by unanchored/missing or not-yet-extracted page(s): cap tail
+        const maxReasonableEnd = Math.min(words.length - 1, endMatchedWordIndex + reasonableTail)
+        endWordIndex = Math.min(untilNext, maxReasonableEnd)
+      }
+    } else {
+      const remaining = words.length - 1 - endMatchedWordIndex
+      if (
+        (hasFullBook || pageNum >= totalPdfPages) &&
+        remaining <= Math.max(250, entry.tokens.length * 2)
+      ) {
+        endWordIndex = words.length - 1
+      } else {
+        endWordIndex = Math.min(words.length - 1, endMatchedWordIndex + reasonableTail)
+      }
+    }
+
+    endWordIndex = Math.max(startWordIndex, endWordIndex)
 
     pageRanges.push({
-      pageNumber: entry.pageNumber,
-      startWordIndex: refinedStart,
-      endWordIndex: refinedEnd,
+      pageNumber: pageNum,
+      startWordIndex,
+      endWordIndex,
       isImageOnly: false,
-      isAnchored: entry.anchor !== null,
+      isAnchored: true,
     })
-    pageWordPositions.set(entry.pageNumber, aligned.positions)
-  }
 
-  // Step 5: Enforce strict monotonicity & close small gaps between consecutive text pages
-  // so no spoken word falls into limbo and page N never overlaps page N-1.
-  let prevValidIdx = -1
-  for (let i = 0; i < pageRanges.length; i++) {
-    const curr = pageRanges[i]
-    if (curr.startWordIndex < 0) continue
-
-    if (prevValidIdx >= 0) {
-      const prev = pageRanges[prevValidIdx]
-      if (curr.startWordIndex <= prev.startWordIndex) {
-        curr.startWordIndex = Math.min(words.length - 1, prev.endWordIndex + 1)
-        curr.endWordIndex = Math.max(curr.startWordIndex, curr.endWordIndex)
-      }
-      if (prev.endWordIndex >= curr.startWordIndex) {
-        prev.endWordIndex = Math.max(prev.startWordIndex, curr.startWordIndex - 1)
-      } else if (curr.startWordIndex > prev.endWordIndex + 1) {
-        // Close gap seamlessly by extending previous page's end right up to curr.startWordIndex - 1
-        prev.endWordIndex = curr.startWordIndex - 1
-      }
-    }
-
-    prevValidIdx = i
-  }
-
-  // Extend the last valid page to the end of the book if all pages have been extracted
-  if (prevValidIdx >= 0 && pageData.length >= totalPdfPages) {
-    pageRanges[prevValidIdx].endWordIndex = Math.max(
-      pageRanges[prevValidIdx].endWordIndex,
-      words.length - 1
+    const positions = matchPageTokensToAudio(
+      entry.tokens,
+      chromeMasks[i],
+      words,
+      startWordIndex,
+      endWordIndex
     )
+    pageWordPositions.set(pageNum, positions)
   }
 
   return { pageRanges, pageWordPositions }
@@ -1213,7 +1794,7 @@ export function alignSinglePageNearWord(
   prepared: PreparedAudioIndex,
   approxWordIndex: number
 ): { range: PageWordRange; positions: WordPosition[] } | null {
-  const { words, audioTokens, firstAudioIdxByWord } = prepared
+  const { words, audioTokens, ngramIndex, firstAudioIdxByWord } = prepared
   if (words.length === 0 || audioTokens.length === 0) return null
 
   const expanded = expandCompactTokens(extractedPage.tokens)
@@ -1231,36 +1812,59 @@ export function alignSinglePageNearWord(
     }
   }
 
+  const chromeMask = new Array<boolean>(sorted.length).fill(false)
+  const collapsedSeq = buildCollapsedSequence(sorted, chromeMask)
+  const rawSeq = buildRawSequence(sorted, chromeMask)
+
   const clampedWord = Math.max(0, Math.min(words.length - 1, approxWordIndex))
   const centerAudioIdx = firstAudioIdxByWord[clampedWord] ?? 0
-  const localMin = Math.max(0, centerAudioIdx - 3500)
-  const localMax = Math.min(audioTokens.length, centerAudioIdx + 3500)
+  const localMin = Math.max(0, centerAudioIdx - 4000)
+  const localMax = Math.min(audioTokens.length - 1, centerAudioIdx + 4000 + sorted.length)
 
-  let match = findPageAnchor(sorted, prepared, localMin, localMax - localMin)
-  if (!match && (localMin > 0 || localMax < audioTokens.length)) {
-    match = findPageAnchor(sorted, prepared, 0, audioTokens.length)
+  let candidate = findPageAnchorCandidate(
+    collapsedSeq,
+    rawSeq,
+    ngramIndex,
+    localMin,
+    localMax,
+    centerAudioIdx,
+    -1,
+    0
+  )
+
+  // If the visible page isn't near approxWordIndex (e.g. user jumped far ahead),
+  // run a full-book 4-gram consensus pass requiring high cluster confidence.
+  if (!candidate && (localMin > 0 || localMax < audioTokens.length - 1)) {
+    const fullCand = findPageAnchorCandidate(
+      collapsedSeq,
+      rawSeq,
+      ngramIndex,
+      0,
+      audioTokens.length - 1,
+      centerAudioIdx,
+      -1,
+      2
+    )
+    if (
+      fullCand &&
+      fullCand.cluster.nGram === 4 &&
+      fullCand.cluster.matchedBodyTokens >= Math.min(20, Math.max(8, Math.ceil(fullCand.bodyLen * 0.2)))
+    ) {
+      candidate = fullCand
+    }
   }
-  if (!match) return null
 
-  const approxEnd = Math.min(
-    words.length - 1,
-    match.estimatedStartWordIndex + Math.max(sorted.length + 40, Math.round(sorted.length * 1.35))
+  if (!candidate) return null
+
+  const startWordIndex = audioTokens[candidate.anchorAudioIdx].wordIndex
+  const matchedEndWord = audioTokens[candidate.endAudioIdx].wordIndex
+  const reasonableTail = Math.max(40, Math.round(sorted.length * 0.35))
+  const endWordIndex = Math.max(
+    startWordIndex,
+    Math.min(words.length - 1, matchedEndWord + reasonableTail)
   )
-  const aligned = alignWordsToPageTokens(
-    sorted,
-    words,
-    match.estimatedStartWordIndex,
-    approxEnd,
-    { tokenIndex: match.origTokenIndex, wordIndex: match.wordIndex }
-  )
-  const startWordIndex =
-    aligned.matchedCount >= 2 && aligned.matchedMinWord >= 0
-      ? aligned.matchedMinWord
-      : match.estimatedStartWordIndex
-  const endWordIndex =
-    aligned.matchedCount >= 2 && aligned.matchedMaxWord >= 0
-      ? Math.max(startWordIndex, aligned.matchedMaxWord)
-      : approxEnd
+
+  const positions = matchPageTokensToAudio(sorted, chromeMask, words, startWordIndex, endWordIndex)
 
   return {
     range: {
@@ -1270,7 +1874,7 @@ export function alignSinglePageNearWord(
       isImageOnly: false,
       isAnchored: true,
     },
-    positions: aligned.positions,
+    positions,
   }
 }
 
@@ -1285,7 +1889,9 @@ export function resolvePdfPageForWord(
   totalWords: number
 ): number {
   const safeTotal = Math.max(1, totalPdfPages)
-  const validRanges = pageRanges.filter((r) => r.startWordIndex >= 0 && r.endWordIndex >= r.startWordIndex)
+  const validRanges = pageRanges.filter(
+    (r) => r.startWordIndex >= 0 && r.endWordIndex >= r.startWordIndex
+  )
 
   if (validRanges.length === 0) {
     if (totalWords <= 0) return 1
@@ -1353,6 +1959,9 @@ export function getPageStartWordIndex(
   if (totalWords <= 0) return -1
   return Math.max(
     0,
-    Math.min(totalWords - 1, Math.floor(((pageNumber - 1) / Math.max(1, totalPdfPages)) * totalWords))
+    Math.min(
+      totalWords - 1,
+      Math.floor(((pageNumber - 1) / Math.max(1, totalPdfPages)) * totalWords)
+    )
   )
 }

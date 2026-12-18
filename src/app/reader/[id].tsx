@@ -713,9 +713,15 @@ export default function ReaderScreen() {
       const total = pdfTotalPagesRef.current ?? indexedCount
 
       // Fast path: align the currently displayed page immediately (<150ms) before full scan completes
-      if (isPriority && pdfPageRangesRef.current.length === 0 && batch[0]) {
+      const priorityPage = isPriority ? batch[0] : null
+      const priorityAlreadyAnchored =
+        priorityPage != null &&
+        pdfPageRangesRef.current.some(
+          (r) => r.pageNumber === priorityPage.pageNumber && r.isAnchored
+        )
+      if (priorityPage && !priorityAlreadyAnchored && indexedCount < total) {
         const quick = alignSinglePageNearWord(
-          batch[0],
+          priorityPage,
           preparedAudio,
           useAudioStore.getState().activeWordIndex
         )
@@ -729,8 +735,14 @@ export default function ReaderScreen() {
         return
       }
 
-      // Run incremental alignment as batches stream in, and guaranteed final pass at 100%
-      if (indexedCount >= total || indexedCount <= 16 || indexedCount % 16 === 0) {
+      // Run incremental alignment at an adaptive cadence on large books, and guaranteed final pass at 100%
+      const syncBatchStride = total > 200 ? 64 : total > 80 ? 32 : 16
+      if (
+        indexedCount >= total ||
+        indexedCount === 8 ||
+        indexedCount === 16 ||
+        indexedCount % syncBatchStride === 0
+      ) {
         runFullPdfAlignment(total)
       }
     },
