@@ -14,6 +14,7 @@ import {
 import * as Haptics from 'expo-haptics'
 import { ChevronLeft, ChevronRight, Image as ImageIcon } from 'lucide-react-native'
 import { useAudioStore } from '@/features/audio/store'
+import type { SelectionWordRange } from '@/features/ai/types'
 import {
   colors,
   radii,
@@ -51,8 +52,11 @@ export interface PdfPageCanvasProps {
   syncProgress?: { indexed: number; total: number } | null
   highlights: PdfHighlightRange[]
   activePenColor: string | null
+  aiSelectionRange?: SelectionWordRange | null
   autoPausedOnImage: boolean
   onWordTap: (wordIndex: number) => void
+  onWordLongPressForAi?: (wordIndex: number) => void
+  onExtendAiSelection?: (wordIndex: number) => void
   onPageCount: (numPages: number) => void
   onPagesExtracted: (pages: ExtractedPdfPage[], isPriority: boolean) => void
   onImageOnlyPage: (pageNumber: number, isImageOnly: boolean) => void
@@ -69,6 +73,8 @@ type BridgeMessage =
   | { type: 'pageRendered'; pageNumber: number; isImageOnly: boolean; wordCount: number }
   | { type: 'pagesExtracted'; pages: ExtractedPdfPage[]; isPriority: boolean }
   | { type: 'wordTap'; wordIndex: number }
+  | { type: 'wordLongPress'; wordIndex: number }
+  | { type: 'wordExtendAi'; wordIndex: number }
   | { type: 'rangeSelect'; start: number; end: number }
   | { type: 'canvasTap' }
   | { type: 'error'; message: string; fatal?: boolean }
@@ -144,6 +150,10 @@ function buildPdfBridgeHtml(
     background: rgba(224, 159, 76, 0.44) !important;
     box-shadow: 0 0 0 2px rgba(224, 159, 76, 0.88);
   }
+  .word-box.ai-selected {
+    background: rgba(224, 159, 76, 0.34) !important;
+    box-shadow: 0 0 0 1.5px rgba(224, 159, 76, 0.85);
+  }
   #status {
     position: fixed;
     inset: 0;
@@ -176,6 +186,8 @@ function buildPdfBridgeHtml(
   let highlights = [];
   let activePenColor = null;
   let penStartWord = null;
+  let aiSelectionRange = null;
+  let suppressNextClick = false;
   let renderTask = null;
   let renderSeq = 0;
 
@@ -243,7 +255,26 @@ function buildPdfBridgeHtml(
       el.classList.remove('active-blue', 'active-underline', 'active-focus');
       el.style.backgroundColor = findSavedHighlightColor(wIdx);
     }
+    applyAiSelectionRange();
     updateActiveWord(activeWordIndex, false);
+  }
+
+  function applyAiSelectionRange() {
+    const boxes = overlay.children;
+    for (let i = 0; i < boxes.length; i++) {
+      const el = boxes[i];
+      const wIdx = Number(el.dataset.wordIndex);
+      const isSelected = Boolean(
+        aiSelectionRange &&
+        wIdx >= aiSelectionRange.start &&
+        wIdx <= aiSelectionRange.end
+      );
+      if (isSelected) {
+        el.classList.add('ai-selected');
+      } else {
+        el.classList.remove('ai-selected');
+      }
+    }
   }
 
   function scrollElementIntoViewIfNeeded(el) {
@@ -316,8 +347,52 @@ function buildPdfBridgeHtml(
         btn.style.backgroundColor = savedBg;
       }
 
+      let lpTimer = null;
+      let lpStartX = 0;
+      let lpStartY = 0;
+
+      function clearLpTimer() {
+        if (lpTimer !== null) {
+          clearTimeout(lpTimer);
+          lpTimer = null;
+        }
+      }
+
+      btn.addEventListener('touchstart', function(ev) {
+        if (activePenColor) return;
+        const touch = ev.touches && ev.touches[0];
+        if (!touch) return;
+        lpStartX = touch.clientX;
+        lpStartY = touch.clientY;
+        clearLpTimer();
+        lpTimer = setTimeout(function() {
+          lpTimer = null;
+          suppressNextClick = true;
+          post({ type: 'wordLongPress', wordIndex: wIdx });
+        }, 420);
+      }, { passive: true });
+
+      btn.addEventListener('touchmove', function(ev) {
+        if (lpTimer === null) return;
+        const touch = ev.touches && ev.touches[0];
+        if (!touch) {
+          clearLpTimer();
+          return;
+        }
+        if (Math.abs(touch.clientX - lpStartX) > 10 || Math.abs(touch.clientY - lpStartY) > 10) {
+          clearLpTimer();
+        }
+      }, { passive: true });
+
+      btn.addEventListener('touchend', clearLpTimer, { passive: true });
+      btn.addEventListener('touchcancel', clearLpTimer, { passive: true });
+
       btn.addEventListener('click', function(ev) {
         ev.stopPropagation();
+        if (suppressNextClick) {
+          suppressNextClick = false;
+          return;
+        }
         if (activePenColor) {
           if (penStartWord === null) {
             penStartWord = wIdx;
@@ -328,6 +403,8 @@ function buildPdfBridgeHtml(
             penStartWord = null;
             post({ type: 'rangeSelect', start, end });
           }
+        } else if (aiSelectionRange) {
+          post({ type: 'wordExtendAi', wordIndex: wIdx });
         } else {
           post({ type: 'wordTap', wordIndex: wIdx });
         }
@@ -343,6 +420,7 @@ function buildPdfBridgeHtml(
     }
 
     overlay.appendChild(frag);
+    applyAiSelectionRange();
     updateActiveWord(activeWordIndex, true);
   }
 
@@ -535,6 +613,12 @@ function buildPdfBridgeHtml(
     setPenColor: function(color) {
       activePenColor = color || null;
       penStartWord = null;
+    },
+    setSelectionRange: function(range) {
+      aiSelectionRange = range && typeof range.start === 'number' && typeof range.end === 'number'
+        ? { start: Math.min(range.start, range.end), end: Math.max(range.start, range.end) }
+        : null;
+      applyAiSelectionRange();
     }
   };
 
@@ -588,8 +672,11 @@ export const PdfPageCanvas = React.memo(function PdfPageCanvas({
   syncProgress,
   highlights,
   activePenColor,
+  aiSelectionRange,
   autoPausedOnImage,
   onWordTap,
+  onWordLongPressForAi,
+  onExtendAiSelection,
   onPageCount,
   onPagesExtracted,
   onImageOnlyPage,
@@ -667,6 +754,12 @@ export const PdfPageCanvas = React.memo(function PdfPageCanvas({
     inject(`window.__AUDITECA_BRIDGE__.setPenColor(${JSON.stringify(activePenColor)})`)
   }, [inject, activePenColor])
 
+  useEffect(() => {
+    inject(
+      `window.__AUDITECA_BRIDGE__.setSelectionRange(${JSON.stringify(aiSelectionRange ?? null)})`
+    )
+  }, [inject, aiSelectionRange])
+
   const handleMessage = useCallback(
     (event: WebViewMessageEvent) => {
       try {
@@ -691,6 +784,14 @@ export const PdfPageCanvas = React.memo(function PdfPageCanvas({
             void Haptics.selectionAsync().catch(() => {})
             onWordTap(msg.wordIndex)
             break
+          case 'wordLongPress':
+            void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {})
+            onWordLongPressForAi?.(msg.wordIndex)
+            break
+          case 'wordExtendAi':
+            void Haptics.selectionAsync().catch(() => {})
+            onExtendAiSelection?.(msg.wordIndex)
+            break
           case 'rangeSelect':
             void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {})
             onCreateHighlightRange?.(msg.start, msg.end)
@@ -712,10 +813,12 @@ export const PdfPageCanvas = React.memo(function PdfPageCanvas({
     [
       onCanvasTap,
       onCreateHighlightRange,
+      onExtendAiSelection,
       onFatalPdfError,
       onImageOnlyPage,
       onPageCount,
       onPagesExtracted,
+      onWordLongPressForAi,
       onWordTap,
     ]
   )

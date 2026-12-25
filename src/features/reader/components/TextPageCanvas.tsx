@@ -12,6 +12,7 @@ import { Gesture, GestureDetector } from 'react-native-gesture-handler'
 import * as Haptics from 'expo-haptics'
 import { ChevronLeft, ChevronRight, Highlighter } from 'lucide-react-native'
 import { useAudioStore } from '@/features/audio/store'
+import type { SelectionWordRange } from '@/features/ai/types'
 import {
   colors,
   radii,
@@ -38,7 +39,10 @@ export interface TextPageCanvasProps {
   totalPages: number
   highlights: TextHighlightRange[]
   activePenColor: string | null
+  aiSelectionRange?: SelectionWordRange | null
   onWordTap: (wordIndex: number) => void
+  onWordLongPressForAi?: (wordIndex: number) => void
+  onExtendAiSelection?: (wordIndex: number) => void
   onCreateHighlightRange: (startIndex: number, endIndex: number) => void
   onBookmarkTap: (bookmark: BookmarkItem) => void
   onNextPage: () => void
@@ -96,7 +100,10 @@ export const TextPageCanvas = React.memo(function TextPageCanvas({
   totalPages,
   highlights,
   activePenColor,
+  aiSelectionRange,
   onWordTap,
+  onWordLongPressForAi,
+  onExtendAiSelection,
   onCreateHighlightRange,
   onBookmarkTap,
   onNextPage,
@@ -170,6 +177,12 @@ export const TextPageCanvas = React.memo(function TextPageCanvas({
         return
       }
 
+      if (aiSelectionRange && onExtendAiSelection) {
+        void Haptics.selectionAsync().catch(() => {})
+        onExtendAiSelection(globalIdx)
+        return
+      }
+
       const saved = highlightMap.get(globalIdx)
       if (saved && globalIdx !== activeWordIndex) {
         onBookmarkTap(saved.bookmark)
@@ -182,18 +195,28 @@ export const TextPageCanvas = React.memo(function TextPageCanvas({
     [
       activePenColor,
       activeWordIndex,
+      aiSelectionRange,
       highlightMap,
       onBookmarkTap,
       onCreateHighlightRange,
+      onExtendAiSelection,
       onWordTap,
       pendingStartIndex,
     ]
   )
 
-  const handleWordLongPress = useCallback((globalIdx: number) => {
-    void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {})
-    setPendingStartIndex(globalIdx)
-  }, [])
+  const handleWordLongPress = useCallback(
+    (globalIdx: number) => {
+      void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {})
+      if (!activePenColor && onWordLongPressForAi) {
+        setPendingStartIndex(null)
+        onWordLongPressForAi(globalIdx)
+        return
+      }
+      setPendingStartIndex(globalIdx)
+    },
+    [activePenColor, onWordLongPressForAi]
+  )
 
   // Safe horizontal swipe gesture: avoids iOS edge-back conflict by ignoring gestures starting < 28pt from left edge
   const swipeGesture = useMemo(
@@ -265,6 +288,11 @@ export const TextPageCanvas = React.memo(function TextPageCanvas({
                 const globalIdx = pageStartIndex + idx
                 const isActive = globalIdx === activeWordIndex
                 const isPendingStart = pendingStartIndex === globalIdx
+                const isAiSelected = Boolean(
+                  aiSelectionRange &&
+                    globalIdx >= aiSelectionRange.start &&
+                    globalIdx <= aiSelectionRange.end
+                )
                 const saved = highlightMap.get(globalIdx)
 
                 const wordStyle: TextStyle[] = []
@@ -272,6 +300,16 @@ export const TextPageCanvas = React.memo(function TextPageCanvas({
                   wordStyle.push({
                     backgroundColor:
                       theme === 'night' ? `${saved.color}48` : `${saved.color}40`,
+                  })
+                }
+                if (isAiSelected) {
+                  wordStyle.push({
+                    backgroundColor:
+                      theme === 'night'
+                        ? 'rgba(224, 159, 76, 0.34)'
+                        : 'rgba(224, 159, 76, 0.28)',
+                    textDecorationLine: 'underline',
+                    textDecorationColor: colors.accent,
                   })
                 }
                 if (isPendingStart) {

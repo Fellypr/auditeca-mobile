@@ -19,6 +19,7 @@ import {
   CheckCircle2,
   ChevronLeft,
   Download,
+  GraduationCap,
   Highlighter,
   List,
   Maximize2,
@@ -71,6 +72,19 @@ import {
 } from '@/features/reader/pdfSync'
 import { ReadingSettingsSheet } from '@/features/reader/components/ReadingSettingsSheet'
 import { ResumePromptBanner } from '@/features/reader/components/ResumePromptBanner'
+import {
+  AiOptionsBar,
+  StudyModeSheet,
+  TutorExplanationCard,
+  buildReadExcerptForQuiz,
+  buildSelectionContext,
+  expandWordToSentenceRange,
+  getSelectedTextFromRange,
+  useStudyQuiz,
+  useTranslation,
+  useTutorExplain,
+  type SelectionWordRange,
+} from '@/features/ai'
 import {
   ApiError,
   apiFetch,
@@ -164,6 +178,18 @@ export default function ReaderScreen() {
   const [focusMode, setFocusMode] = useState(false)
   const [focusChromeVisible, setFocusChromeVisible] = useState(true)
   const [resumeSeconds, setResumeSeconds] = useState<number | null>(null)
+
+  const [aiSelectionState, setAiSelectionState] = useState<{
+    range: SelectionWordRange
+    expanded: boolean
+    contextKey: string
+  } | null>(null)
+  const [studyModeBookKey, setStudyModeBookKey] = useState<string | null>(null)
+  const studyQuizBookKeyRef = useRef<string | null>(null)
+
+  const translation = useTranslation()
+  const tutorExplain = useTutorExplain()
+  const studyQuiz = useStudyQuiz()
 
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const autoPausedOnImageRef = useRef(false)
@@ -1102,6 +1128,156 @@ export default function ReaderScreen() {
 
   const pageStartIndex = (safeCurrentPage - 1) * wordsPerPage
   const pageEndIndex = Math.min(words.length, pageStartIndex + wordsPerPage)
+
+  const currentBookKey = bookId ?? '__default__'
+  const aiSelectionContextKey = `${currentBookKey}|${viewMode}|${safeCurrentPage}`
+  const aiSelection =
+    activePen === null && aiSelectionState?.contextKey === aiSelectionContextKey
+      ? aiSelectionState.range
+      : null
+  const aiSentenceExpanded = Boolean(aiSelection && aiSelectionState?.expanded)
+  const studyModeOpen = studyModeBookKey === currentBookKey
+
+  const clearAiSelection = useCallback(() => {
+    setAiSelectionState(null)
+    translation.reset()
+    tutorExplain.reset()
+  }, [translation, tutorExplain])
+
+  const selectedAiText = useMemo(
+    () => getSelectedTextFromRange(words, aiSelection),
+    [words, aiSelection]
+  )
+
+  const visiblePageEndWordIndex = useMemo(() => {
+    if (isSheetMode) {
+      const range = pdfPageRanges.find((r) => r.pageNumber === safeCurrentPage)
+      if (range && range.endWordIndex >= 0) {
+        return range.endWordIndex
+      }
+    }
+    return Math.max(0, pageEndIndex - 1)
+  }, [isSheetMode, pageEndIndex, pdfPageRanges, safeCurrentPage])
+
+  const handleWordLongPressForAi = useCallback(
+    (wordIndex: number) => {
+      setAiSelectionState({
+        range: { start: wordIndex, end: wordIndex },
+        expanded: false,
+        contextKey: aiSelectionContextKey,
+      })
+      translation.reset()
+      tutorExplain.reset()
+    },
+    [aiSelectionContextKey, translation, tutorExplain]
+  )
+
+  const handleExtendAiSelection = useCallback(
+    (wordIndex: number) => {
+      setAiSelectionState((prev) => {
+        if (!prev || prev.contextKey !== aiSelectionContextKey) {
+          return {
+            range: { start: wordIndex, end: wordIndex },
+            expanded: false,
+            contextKey: aiSelectionContextKey,
+          }
+        }
+        return {
+          range: {
+            start: Math.min(prev.range.start, wordIndex),
+            end: Math.max(prev.range.end, wordIndex),
+          },
+          expanded: false,
+          contextKey: aiSelectionContextKey,
+        }
+      })
+      translation.reset()
+      tutorExplain.reset()
+    },
+    [aiSelectionContextKey, translation, tutorExplain]
+  )
+
+  const handleExpandAiSentence = useCallback(() => {
+    if (!aiSelection) return
+    const expanded = expandWordToSentenceRange(words, aiSelection.start)
+    setAiSelectionState({
+      range: expanded,
+      expanded: true,
+      contextKey: aiSelectionContextKey,
+    })
+    translation.reset()
+    tutorExplain.reset()
+  }, [aiSelection, aiSelectionContextKey, translation, tutorExplain, words])
+
+  const handleAiHighlight = useCallback(() => {
+    if (!aiSelection) return
+    const { start, end } = aiSelection
+    clearAiSelection()
+    void handleCreateHighlightRange(start, end)
+  }, [aiSelection, clearAiSelection, handleCreateHighlightRange])
+
+  const handleAiExplain = useCallback(
+    (options?: { skipCache?: boolean }) => {
+      if (!aiSelection) return
+      translation.reset()
+      const ctx = buildSelectionContext(
+        words,
+        aiSelection,
+        useAudioStore.getState().activeWordIndex,
+        title,
+        activeChapterInfo.chapter
+      )
+      void tutorExplain.explain(ctx, options)
+    },
+    [activeChapterInfo.chapter, aiSelection, title, translation, tutorExplain, words]
+  )
+
+  const handleAiTranslate = useCallback(() => {
+    if (!selectedAiText) return
+    tutorExplain.reset()
+    void translation.translate(selectedAiText)
+  }, [selectedAiText, translation, tutorExplain])
+
+  const handleToggleTranslateSourceLang = useCallback(() => {
+    const nextLang = translation.sourceLang === 'en' ? 'auto' : 'en'
+    if (selectedAiText) {
+      void translation.translate(selectedAiText, nextLang)
+    } else {
+      translation.setSourceLang(nextLang)
+    }
+  }, [selectedAiText, translation])
+
+  const handleGenerateStudyQuiz = useCallback(
+    (options?: { skipCache?: boolean }) => {
+      const ctx = buildReadExcerptForQuiz({
+        words,
+        activeWordIndex: useAudioStore.getState().activeWordIndex,
+        visiblePageEndWordIndex,
+        bookmarks,
+        bookTitle: title,
+        chapter: activeChapterInfo.chapter,
+      })
+      void studyQuiz.generateQuiz(
+        {
+          readExcerpt: ctx.readExcerpt,
+          bookTitle: ctx.bookTitle,
+          chapter: ctx.chapter,
+          highlights: ctx.highlights,
+          questionCount: studyQuiz.questionCount,
+        },
+        options
+      )
+    },
+    [
+      activeChapterInfo.chapter,
+      bookmarks,
+      studyQuiz,
+      title,
+      visiblePageEndWordIndex,
+      words,
+    ]
+  )
+
   const percentCompleted = totalPages > 0 ? Math.round((safeCurrentPage / totalPages) * 100) : 0
   const showChrome = !focusMode || focusChromeVisible
   const pageThemeTokens = readingThemes[theme]
@@ -1214,6 +1390,31 @@ export default function ReaderScreen() {
           </View>
 
           <View style={styles.subActions}>
+            {words.length > 0 ? (
+              <Pressable
+                onPress={() => {
+                  void Haptics.selectionAsync().catch(() => {})
+                  if (studyQuizBookKeyRef.current !== currentBookKey) {
+                    studyQuizBookKeyRef.current = currentBookKey
+                    studyQuiz.resetQuiz()
+                  }
+                  setStudyModeBookKey(currentBookKey)
+                }}
+                accessibilityRole="button"
+                accessibilityLabel="Abrir Modo Estudo com IA"
+                style={({ pressed }) => [
+                  styles.subIconBtn,
+                  studyModeOpen && styles.iconBtnActive,
+                  pressed && styles.pressed,
+                ]}
+              >
+                <GraduationCap
+                  size={18}
+                  color={studyModeOpen ? colors.accent : colors.muted}
+                />
+              </Pressable>
+            ) : null}
+
             {isNativeStorageSupported() && currentBookRecord ? (
               <Pressable
                 onPress={() => {
@@ -1411,8 +1612,11 @@ export default function ReaderScreen() {
             syncProgress={pdfSyncProgress}
             highlights={pdfHighlights}
             activePenColor={activePenColor}
+            aiSelectionRange={aiSelection}
             autoPausedOnImage={autoPausedOnImage}
             onWordTap={handleWordTap}
+            onWordLongPressForAi={handleWordLongPressForAi}
+            onExtendAiSelection={handleExtendAiSelection}
             onPageCount={(num) => {
               pdfTotalPagesRef.current = num
               setPdfTotalPages(num)
@@ -1439,7 +1643,10 @@ export default function ReaderScreen() {
             totalPages={textTotalPages}
             highlights={textHighlights}
             activePenColor={activePenColor}
+            aiSelectionRange={aiSelection}
             onWordTap={handleWordTap}
+            onWordLongPressForAi={handleWordLongPressForAi}
+            onExtendAiSelection={handleExtendAiSelection}
             onCreateHighlightRange={(s, e) => void handleCreateHighlightRange(s, e)}
             onBookmarkTap={(bm) => setSelectedBookmark(bm)}
             onNextPage={handleNextPage}
@@ -1448,6 +1655,37 @@ export default function ReaderScreen() {
           />
         )}
       </View>
+
+      {/* Floating AI Tutor Card & Options Bar above Audio Player Dock */}
+      {!loadError && aiSelection && selectedAiText ? (
+        <>
+          <TutorExplanationCard
+            isLoading={tutorExplain.isExplaining}
+            data={tutorExplain.tutorData}
+            rawText={tutorExplain.tutorRawText}
+            error={tutorExplain.tutorError}
+            onRetry={() => handleAiExplain({ skipCache: true })}
+            onClose={tutorExplain.reset}
+          />
+          <AiOptionsBar
+            selectedText={selectedAiText}
+            isSentenceExpanded={aiSentenceExpanded}
+            isExplaining={tutorExplain.isExplaining}
+            hasExplanation={Boolean(tutorExplain.tutorData || tutorExplain.tutorRawText)}
+            translationStatus={translation.status}
+            translatedText={translation.translatedText}
+            translationError={translation.error}
+            sourceLang={translation.sourceLang}
+            onHighlight={handleAiHighlight}
+            onExplain={() => handleAiExplain()}
+            onTranslate={handleAiTranslate}
+            onRetryTranslate={handleAiTranslate}
+            onToggleSourceLang={handleToggleTranslateSourceLang}
+            onExpandSentence={handleExpandAiSentence}
+            onClose={clearAiSelection}
+          />
+        </>
+      ) : null}
 
       {/* Bottom Ergonomic Audio Player Dock */}
       {!loadError ? (
@@ -1520,6 +1758,25 @@ export default function ReaderScreen() {
         onGoToBookmark={handleSelectBookmark}
         onUpdateBookmark={handleUpdateBookmark}
         onDeleteBookmark={handleDeleteBookmark}
+      />
+
+      {/* AI Study Mode Sheet */}
+      <StudyModeSheet
+        visible={studyModeOpen}
+        onClose={() => setStudyModeBookKey(null)}
+        chapterLabel={activeChapterInfo.chapter || title}
+        status={studyQuiz.status}
+        questionCount={studyQuiz.questionCount}
+        onSelectQuestionCount={studyQuiz.setQuestionCount}
+        quiz={studyQuiz.quiz}
+        currentIndex={studyQuiz.currentIndex}
+        answers={studyQuiz.answers}
+        score={studyQuiz.score}
+        error={studyQuiz.error}
+        onGenerate={handleGenerateStudyQuiz}
+        onSelectAnswer={studyQuiz.selectAnswer}
+        onNextQuestion={studyQuiz.nextQuestion}
+        onReset={studyQuiz.resetQuiz}
       />
     </SafeAreaView>
   )
