@@ -1,4 +1,5 @@
 import type {
+  BookMapChapter,
   BookReadingState,
   BookRecord,
   DashboardBook,
@@ -251,4 +252,103 @@ export function sanitizeWordMap(value: unknown): WordTiming[] | null {
   }
 
   return cleaned.length > 0 ? cleaned : null
+}
+
+/**
+ * Extracts and sanitizes real chapter metadata from `{ words, chapters }` map JSON payloads.
+ * Returns `[]` safely for legacy flat `WordTiming[]` maps.
+ */
+export function extractMapChapters(value: unknown, totalWords?: number): BookMapChapter[] {
+  let payload: unknown = value
+  if (typeof payload === 'string') {
+    const cleaned = payload.replace(/^\uFEFF/, '').trim()
+    if (!cleaned) return []
+    try {
+      payload = JSON.parse(cleaned) as unknown
+    } catch {
+      return []
+    }
+  }
+
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    return []
+  }
+
+  const obj = payload as Record<string, unknown>
+  const rawChapters = Array.isArray(obj.chapters)
+    ? obj.chapters
+    : obj.data && typeof obj.data === 'object' && Array.isArray((obj.data as Record<string, unknown>).chapters)
+      ? ((obj.data as Record<string, unknown>).chapters as unknown[])
+      : null
+
+  if (!rawChapters || rawChapters.length === 0) return []
+
+  const maxWordIndex =
+    typeof totalWords === 'number' && Number.isFinite(totalWords) && totalWords > 0
+      ? Math.floor(totalWords) - 1
+      : null
+
+  const normalized: BookMapChapter[] = []
+  let prevWordIndex = 0
+
+  for (let i = 0; i < rawChapters.length; i++) {
+    const entry = rawChapters[i]
+    if (!entry || typeof entry !== 'object') continue
+    const raw = entry as Record<string, unknown>
+
+    const title = typeof raw.title === 'string' ? raw.title.replace(/\s+/g, ' ').trim() : ''
+    if (!title) continue
+
+    const rawWordIdx = Number(raw.wordIndex ?? raw.word_index)
+    if (!Number.isFinite(rawWordIdx) || rawWordIdx < 0) continue
+
+    let wordIndex = Math.max(prevWordIndex, Math.floor(rawWordIdx))
+    if (maxWordIndex !== null) {
+      wordIndex = Math.min(maxWordIndex, wordIndex)
+    }
+
+    const rawEndIdx = Number(raw.endWordIndex ?? raw.end_word_index)
+    let endWordIndex = Number.isFinite(rawEndIdx) ? Math.max(wordIndex, Math.floor(rawEndIdx)) : wordIndex
+    if (maxWordIndex !== null) {
+      endWordIndex = Math.min(maxWordIndex, endWordIndex)
+    }
+
+    const rawStartTime = Number(raw.startTime ?? raw.start_time ?? 0)
+    const startTime = Number.isFinite(rawStartTime) && rawStartTime >= 0
+      ? Math.round(rawStartTime * 1000) / 1000
+      : 0
+
+    const rawPage = raw.page != null ? Number(raw.page) : NaN
+    const page = Number.isFinite(rawPage) && rawPage >= 1 ? Math.floor(rawPage) : null
+    const source = raw.source === 'outline' ? 'outline' : raw.source === 'heading' ? 'heading' : undefined
+    const id =
+      typeof raw.id === 'string' && raw.id.trim()
+        ? raw.id.trim()
+        : `ch-${normalized.length + 1}`
+
+    prevWordIndex = wordIndex
+    normalized.push({
+      id,
+      title,
+      wordIndex,
+      endWordIndex,
+      startTime,
+      page,
+      ...(source ? { source } : {}),
+    })
+  }
+
+  // Ensure endWordIndex cleanly reaches right before the next chapter
+  for (let i = 0; i < normalized.length; i++) {
+    if (i + 1 < normalized.length) {
+      normalized[i].endWordIndex = Math.max(
+        normalized[i].wordIndex,
+        normalized[i + 1].wordIndex - 1
+      )
+    } else if (maxWordIndex !== null) {
+      normalized[i].endWordIndex = Math.max(normalized[i].wordIndex, maxWordIndex)
+    }
+  }
+
+  return normalized
 }

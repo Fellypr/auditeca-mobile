@@ -222,6 +222,13 @@ export function buildSelectionContext(
   }
 }
 
+export interface ChapterLike {
+  id: string
+  title: string
+  wordIndex: number
+  endWordIndex: number
+}
+
 export interface BuildQuizExcerptParams {
   words: readonly WordLike[]
   activeWordIndex: number
@@ -229,6 +236,8 @@ export interface BuildQuizExcerptParams {
   bookmarks?: readonly BookmarkLike[]
   bookTitle?: string | null
   chapter?: string | null
+  chapters?: readonly ChapterLike[]
+  targetChapterId?: string | null
 }
 
 export interface BuildQuizExcerptResult {
@@ -252,9 +261,11 @@ export function buildReadExcerptForQuiz({
   bookmarks = [],
   bookTitle,
   chapter,
+  chapters = [],
+  targetChapterId = null,
 }: BuildQuizExcerptParams): BuildQuizExcerptResult {
   const cleanTitle = bookTitle?.trim().slice(0, AI_CONTEXT_LIMITS.maxMetaChars) || null
-  const cleanChapter = chapter?.trim().slice(0, AI_CONTEXT_LIMITS.maxMetaChars) || null
+  let cleanChapter = chapter?.trim().slice(0, AI_CONTEXT_LIMITS.maxMetaChars) || null
 
   if (words.length === 0) {
     return {
@@ -272,12 +283,48 @@ export function buildReadExcerptForQuiz({
     : 0
   const maxReadIndex = Math.max(0, Math.min(words.length - 1, Math.max(safeActive, safePageEnd)))
 
-  // Walk backwards from maxReadIndex collecting tokens up to maxQuizExcerptChars
+  // Strictly anti-spoiler chapter boundaries: never cross maxReadIndex
+  let minAllowedStart = 0
+  let sliceEnd = maxReadIndex
+
+  if (chapters.length > 0) {
+    const readChapters = chapters.filter((ch) => ch.wordIndex <= maxReadIndex)
+
+    if (targetChapterId) {
+      const target = readChapters.find((ch) => ch.id === targetChapterId)
+      if (target) {
+        minAllowedStart = Math.max(0, target.wordIndex)
+        sliceEnd = Math.min(maxReadIndex, Math.max(minAllowedStart, target.endWordIndex))
+        cleanChapter = target.title.trim().slice(0, AI_CONTEXT_LIMITS.maxMetaChars) || cleanChapter
+      }
+    } else if (readChapters.length > 0) {
+      // Isolate current chapter so quiz never mixes end of previous chapter
+      let currentChapter = readChapters[0]
+      for (let i = readChapters.length - 1; i >= 0; i--) {
+        if (readChapters[i].wordIndex <= maxReadIndex) {
+          currentChapter = readChapters[i]
+          break
+        }
+      }
+      const chapterStart = Math.max(0, currentChapter.wordIndex)
+      const chapterExcerptChars = getSelectedTextFromRange(words, {
+        start: chapterStart,
+        end: maxReadIndex,
+      }).length
+      if (chapterExcerptChars >= AI_CONTEXT_LIMITS.minQuizExcerptChars) {
+        minAllowedStart = chapterStart
+        cleanChapter =
+          currentChapter.title.trim().slice(0, AI_CONTEXT_LIMITS.maxMetaChars) || cleanChapter
+      }
+    }
+  }
+
+  // Walk backwards from sliceEnd down to minAllowedStart collecting up to maxQuizExcerptChars
   const collected: string[] = []
   let totalChars = 0
-  let startIdx = maxReadIndex
+  let startIdx = sliceEnd
 
-  for (let i = maxReadIndex; i >= 0; i--) {
+  for (let i = sliceEnd; i >= minAllowedStart; i--) {
     const token = words[i]?.p?.trim()
     if (!token) {
       startIdx = i
@@ -295,8 +342,8 @@ export function buildReadExcerptForQuiz({
   collected.reverse()
   let readExcerpt = normalizeWhitespace(collected.join(' '))
 
-  // If we hit the cap before the start of the book, trim leading partial sentence cleanly
-  if (startIdx > 0 && readExcerpt.length >= AI_CONTEXT_LIMITS.minQuizExcerptChars) {
+  // If we hit the cap before minAllowedStart, trim leading partial sentence cleanly
+  if (startIdx > minAllowedStart && readExcerpt.length >= AI_CONTEXT_LIMITS.minQuizExcerptChars) {
     const firstSentenceBreak = readExcerpt.search(/[.!?…]\s+/)
     if (firstSentenceBreak >= 0) {
       const candidate = readExcerpt.slice(firstSentenceBreak + 2).trim()
@@ -310,12 +357,16 @@ export function buildReadExcerptForQuiz({
     readExcerpt = readExcerpt.slice(readExcerpt.length - AI_CONTEXT_LIMITS.maxQuizExcerptChars).trim()
   }
 
-  // Only include highlights strictly within the already-read frontier (anti-spoiler)
+  // Only include highlights strictly within the selected & already-read frontier (anti-spoiler)
   const seenHighlights = new Set<string>()
   const highlights = bookmarks
     .filter((b) => {
       const endIdx = b.endWordIndex != null ? Math.max(b.wordIndex, b.endWordIndex) : b.wordIndex
-      return endIdx <= maxReadIndex && Boolean(b.selectedText?.trim())
+      return (
+        b.wordIndex >= minAllowedStart &&
+        endIdx <= sliceEnd &&
+        Boolean(b.selectedText?.trim())
+      )
     })
     .sort((a, b) => b.wordIndex - a.wordIndex)
     .map((b) => normalizeWhitespace(b.selectedText).slice(0, AI_CONTEXT_LIMITS.maxHighlightChars))

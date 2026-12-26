@@ -2,7 +2,8 @@ import { Platform } from 'react-native'
 import { Directory, DownloadTask, File, Paths } from 'expo-file-system'
 import { getAssetRequestHeaders, resolveAssetUrl } from '@/shared/api/client'
 import { useAudioStore } from '@/features/audio/store'
-import type { BookRecord, WordTiming } from '@/types'
+import type { BookMapChapter, BookRecord, WordTiming } from '@/types'
+import { extractMapChapters, sanitizeWordMap } from '@/shared/utils/format'
 import { computeStorageUsage, planLruEviction } from './lruEngine'
 import {
   DEFAULT_CACHE_LIMIT_BYTES,
@@ -375,18 +376,33 @@ class AudioStorageManager {
     return plan.reclaimedBytes
   }
 
-  async saveQuickWordMapCache(bookId: string, words: WordTiming[]): Promise<void> {
+  async saveQuickWordMapCache(
+    bookId: string,
+    words: WordTiming[],
+    chapters?: BookMapChapter[]
+  ): Promise<void> {
     if (!isNativeStorageSupported() || !bookId || words.length === 0) return
     try {
       ensureDirectories()
       const file = getQuickWordMapFile(bookId)
-      await file.write(JSON.stringify(words))
+      const payload = {
+        v: 2,
+        words,
+        chapters: chapters ?? [],
+      }
+      await file.write(JSON.stringify(payload))
     } catch (err) {
       console.warn('[AudioStorage] Failed to save quick word-map cache:', err)
     }
   }
 
-  async readQuickWordMapCache(bookId: string): Promise<WordTiming[] | null> {
+  async readQuickWordMapCache(
+    bookId: string
+  ): Promise<{
+    words: WordTiming[]
+    chapters: BookMapChapter[]
+    hasChapterMetadata: boolean
+  } | null> {
     if (!isNativeStorageSupported() || !bookId) return null
     try {
       const file = getQuickWordMapFile(bookId)
@@ -395,10 +411,42 @@ class AudioStorageManager {
       const cleaned = raw.replace(/^\uFEFF/, '').trim()
       if (!cleaned) return null
       const parsed = JSON.parse(cleaned) as unknown
-      if (!Array.isArray(parsed) || parsed.length === 0) return null
-      return parsed as WordTiming[]
+      const words = sanitizeWordMap(parsed)
+      if (!words || words.length === 0) return null
+      const chapters = extractMapChapters(parsed, words.length)
+      const hasChapterMetadata = Boolean(
+        parsed &&
+          typeof parsed === 'object' &&
+          !Array.isArray(parsed) &&
+          ((parsed as { v?: unknown }).v === 2 || 'chapters' in parsed)
+      )
+      return { words, chapters, hasChapterMetadata }
     } catch {
       return null
+    }
+  }
+
+  /**
+   * Upgrades local word-map cache and (when present) the stored offline/auto-cache `wordmap.json`
+   * with versioned `{ v: 2, words, chapters }` metadata so legacy cached books stop re-fetching.
+   */
+  async updateLocalWordMapJson(
+    bookId: string,
+    words: WordTiming[],
+    chapters: BookMapChapter[]
+  ): Promise<void> {
+    if (!isNativeStorageSupported() || !bookId || words.length === 0) return
+    await this.saveQuickWordMapCache(bookId, words, chapters)
+
+    try {
+      await this.hydrate()
+      const entry = this.entries[bookId]
+      if (!entry?.jsonPath) return
+      const jsonFile = new File(entry.jsonPath)
+      if (!jsonFile.exists) return
+      await jsonFile.write(JSON.stringify({ v: 2, words, chapters }))
+    } catch (err) {
+      console.warn('[AudioStorage] Failed to refresh local book word-map:', err)
     }
   }
 
@@ -408,7 +456,7 @@ class AudioStorageManager {
    */
   async startAutoCache(
     book: BookRecord,
-    options?: { preloadedWords?: WordTiming[] }
+    options?: { preloadedWords?: WordTiming[]; preloadedChapters?: BookMapChapter[] }
   ): Promise<void> {
     if (!isNativeStorageSupported() || !book?.id || !book.audioUrl) return
     await this.hydrate()
@@ -416,7 +464,12 @@ class AudioStorageManager {
     if (this.entries[book.id]?.complete) return
     if (this.running.has(book.id)) return
 
-    void this.runDownloadPipeline(book, 'cache', options?.preloadedWords)
+    void this.runDownloadPipeline(
+      book,
+      'cache',
+      options?.preloadedWords,
+      options?.preloadedChapters
+    )
   }
 
   /**
@@ -500,7 +553,8 @@ class AudioStorageManager {
   private async runDownloadPipeline(
     book: BookRecord,
     initialTier: StorageTier,
-    preloadedWords?: WordTiming[]
+    preloadedWords?: WordTiming[],
+    preloadedChapters?: BookMapChapter[]
   ): Promise<void> {
     const bookId = book.id
     const resolvedAudio = resolveAssetUrl(book.audioUrl)
@@ -597,11 +651,16 @@ class AudioStorageManager {
         this.emit()
       }
 
-      // 2. Write preloaded word-map JSON or download over HTTP (best effort if present)
+      // 2. Write preloaded word-map JSON (preserving chapters) or download over HTTP
       let hasJson = false
       if (preloadedWords && preloadedWords.length > 0 && !runState.cancelled) {
         try {
-          await tmpJson.write(JSON.stringify(preloadedWords))
+          const payload = {
+            v: 2,
+            words: preloadedWords,
+            chapters: preloadedChapters ?? [],
+          }
+          await tmpJson.write(JSON.stringify(payload))
           hasJson = tmpJson.exists && getFileSize(tmpJson) > 0
         } catch (err) {
           console.warn('[AudioStorage] Failed to write preloaded word-map:', err)

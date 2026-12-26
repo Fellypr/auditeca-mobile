@@ -58,10 +58,22 @@ export interface WordPosition {
   heightPercent: number
 }
 
+export interface BookMapChapter {
+  id: string
+  title: string
+  wordIndex: number
+  endWordIndex: number
+  startTime: number
+  page?: number | null
+  source?: 'outline' | 'heading'
+}
+
 export interface BookIndexItem {
   id: string
   title: string
   pageNumber: number // 1-based page number
+  wordIndex?: number
+  startTime?: number
   items?: BookIndexItem[]
 }
 

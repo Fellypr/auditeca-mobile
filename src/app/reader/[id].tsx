@@ -41,11 +41,14 @@ import {
   BookIndexSheet,
   BookmarkDetailSheet,
   HighlighterBar,
+  buildOutlineFromMapChapters,
+  buildStudyChaptersFromOutline,
   extractRangeAnchor,
   extractTextAnchor,
   findActiveChapterAndSection,
   generateFallbackOutline,
   resolveBookmarkWordIndex,
+  resolvePdfOutlineItems,
   useBookmarks,
   useCreateBookmark,
   useDeleteBookmark,
@@ -102,9 +105,11 @@ import {
   touchTargets,
   typography,
 } from '@/shared/theme/tokens'
-import { sanitizeWordMap } from '@/shared/utils/format'
+import { extractMapChapters, sanitizeWordMap } from '@/shared/utils/format'
 import {
   getCategoryConfig,
+  type BookIndexItem,
+  type BookMapChapter,
   type BookRecord,
   type BookmarkCategoryId,
   type BookmarkItem,
@@ -157,6 +162,10 @@ export default function ReaderScreen() {
   const [initialDuration, setInitialDuration] = useState<number | null>(null)
   const [initialListenedSeconds, setInitialListenedSeconds] = useState(0)
   const [words, setWords] = useState<WordTiming[]>([])
+  const [mapChapters, setMapChapters] = useState<BookMapChapter[]>([])
+  const [pdfOutlineItems, setPdfOutlineItems] = useState<BookIndexItem[]>([])
+  const [selectedStudyChapterId, setSelectedStudyChapterId] = useState<string | null>(null)
+  const activeWordIndex = useAudioStore((s) => s.activeWordIndex)
 
   const [currentPage, setCurrentPage] = useState(1)
   const [pdfTotalPages, setPdfTotalPages] = useState<number | null>(null)
@@ -283,6 +292,9 @@ export default function ReaderScreen() {
       setAutoPausedOnImage(false)
       setResumeSeconds(null)
       setInitialListenedSeconds(0)
+      setMapChapters([])
+      setPdfOutlineItems([])
+      setSelectedStudyChapterId(null)
       userInteractedWithPlaybackRef.current = false
       extractedPagesRef.current.clear()
 
@@ -441,20 +453,36 @@ export default function ReaderScreen() {
         setInitialDuration(book.durationSeconds ?? null)
 
         let loadedWords: WordTiming[] = []
+        let loadedChapters: BookMapChapter[] = []
+        let needsChapterRefresh = false
         let wordMapError: unknown = null
 
         if (localAssets?.jsonUri) {
           try {
             const rawLocalJson = await audioStorageManager.readLocalJsonFile(localAssets.jsonUri)
             loadedWords = sanitizeWordMap(rawLocalJson) ?? []
+            loadedChapters = extractMapChapters(rawLocalJson, loadedWords.length)
+            const hasChapterMeta = Boolean(
+              rawLocalJson &&
+                typeof rawLocalJson === 'object' &&
+                !Array.isArray(rawLocalJson) &&
+                ((rawLocalJson as { v?: unknown }).v === 2 || 'chapters' in rawLocalJson)
+            )
+            if (loadedWords.length > 0 && !hasChapterMeta) {
+              needsChapterRefresh = true
+            }
           } catch (err) {
             console.warn('[Reader] Falha ao ler mapa de palavras local:', err)
           }
         } else {
           try {
-            const quickCachedWords = await audioStorageManager.readQuickWordMapCache(book.id)
-            if (quickCachedWords && quickCachedWords.length > 0) {
-              loadedWords = quickCachedWords
+            const quickCached = await audioStorageManager.readQuickWordMapCache(book.id)
+            if (quickCached && quickCached.words.length > 0) {
+              loadedWords = quickCached.words
+              loadedChapters = quickCached.chapters
+              if (!quickCached.hasChapterMetadata) {
+                needsChapterRefresh = true
+              }
             }
           } catch (err) {
             console.warn('[Reader] Falha ao ler cache rápido de palavras:', err)
@@ -465,8 +493,13 @@ export default function ReaderScreen() {
           try {
             const rawJson = await fetchAssetJson(resolvedJson, { timeoutMs: 45000 })
             loadedWords = sanitizeWordMap(rawJson) ?? []
+            loadedChapters = extractMapChapters(rawJson, loadedWords.length)
             if (loadedWords.length > 0) {
-              void audioStorageManager.saveQuickWordMapCache(book.id, loadedWords)
+              void audioStorageManager.saveQuickWordMapCache(
+                book.id,
+                loadedWords,
+                loadedChapters
+              )
             } else {
               wordMapError = new Error('Mapa de palavras vazio ou em formato não reconhecido.')
               console.warn(
@@ -522,6 +555,7 @@ export default function ReaderScreen() {
         }
 
         setWords(loadedWords)
+        setMapChapters(loadedChapters)
 
         const targetBook = book
         const estDuration =
@@ -572,14 +606,39 @@ export default function ReaderScreen() {
         // Release the loading spinner immediately once words/PDF and cached progress are ready
         setIsLoading(false)
 
+        // Silently refresh legacy cached word-maps in the background to pick up real chapters
+        if (needsChapterRefresh && loadedWords.length > 0 && resolvedJson) {
+          const cachedWordSnapshot = loadedWords
+          void (async () => {
+            try {
+              const rawJson = await fetchAssetJson(resolvedJson, { timeoutMs: 25000 })
+              if (cancelled) return
+              const refreshedWords = sanitizeWordMap(rawJson)
+              const targetWordCount = refreshedWords?.length ?? cachedWordSnapshot.length
+              const refreshedChapters = extractMapChapters(rawJson, targetWordCount)
+              if (refreshedChapters.length > 0) {
+                setMapChapters(refreshedChapters)
+              }
+              void audioStorageManager.updateLocalWordMapJson(
+                targetBook.id,
+                cachedWordSnapshot,
+                refreshedChapters
+              )
+            } catch {
+              // Best-effort refresh; keep working seamlessly offline
+            }
+          })()
+        }
+
         // Defer progressive background audio caching so it never competes with initial JSON/PDF load
         if (!localAssets && targetBook.audioUrl) {
           const preloadedWords = loadedWords.length > 0 ? loadedWords : undefined
+          const preloadedChapters = loadedChapters.length > 0 ? loadedChapters : undefined
           autoCacheTimer = setTimeout(() => {
             if (cancelled) return
             void audioStorageManager.startAutoCache(
               targetBook,
-              preloadedWords ? { preloadedWords } : undefined
+              preloadedWords ? { preloadedWords, preloadedChapters } : undefined
             )
           }, 1500)
         }
@@ -775,11 +834,34 @@ export default function ReaderScreen() {
     [preparedAudio, runFullPdfAlignment]
   )
 
-  const outlineItems = useMemo(() => generateFallbackOutline(totalPages), [totalPages])
+  const hasRealChapters = mapChapters.length > 0 || pdfOutlineItems.length > 0
+
+  const outlineItems = useMemo(() => {
+    if (mapChapters.length > 0) {
+      return buildOutlineFromMapChapters(
+        mapChapters,
+        isSheetMode ? pdfPageRanges : undefined,
+        wordsPerPage,
+        { isSheetMode }
+      )
+    }
+    if (pdfOutlineItems.length > 0) {
+      return resolvePdfOutlineItems(pdfOutlineItems, pdfPageRanges, wordsPerPage, isSheetMode)
+    }
+    return generateFallbackOutline(totalPages)
+  }, [isSheetMode, mapChapters, pdfOutlineItems, pdfPageRanges, totalPages, wordsPerPage])
+
+  const effectiveStudyChapters = useMemo(() => {
+    if (mapChapters.length > 0) return mapChapters
+    if (pdfOutlineItems.length > 0 && pdfPageRanges.length > 0) {
+      return buildStudyChaptersFromOutline(outlineItems, words.length)
+    }
+    return []
+  }, [mapChapters, outlineItems, pdfOutlineItems.length, pdfPageRanges.length, words.length])
 
   const activeChapterInfo = useMemo(
-    () => findActiveChapterAndSection(outlineItems, safeCurrentPage),
-    [outlineItems, safeCurrentPage]
+    () => findActiveChapterAndSection(outlineItems, safeCurrentPage, activeWordIndex),
+    [activeWordIndex, outlineItems, safeCurrentPage]
   )
 
   const handleWordChange = useCallback(
@@ -1225,11 +1307,11 @@ export default function ReaderScreen() {
         aiSelection,
         useAudioStore.getState().activeWordIndex,
         title,
-        activeChapterInfo.chapter
+        hasRealChapters ? activeChapterInfo.chapter : null
       )
       void tutorExplain.explain(ctx, options)
     },
-    [activeChapterInfo.chapter, aiSelection, title, translation, tutorExplain, words]
+    [activeChapterInfo.chapter, aiSelection, hasRealChapters, title, translation, tutorExplain, words]
   )
 
   const handleAiTranslate = useCallback(() => {
@@ -1247,6 +1329,31 @@ export default function ReaderScreen() {
     }
   }, [selectedAiText, translation])
 
+  const availableStudyChapters = useMemo(() => {
+    if (effectiveStudyChapters.length === 0 || words.length === 0) return []
+    const readFrontier = Math.max(activeWordIndex, visiblePageEndWordIndex)
+    return effectiveStudyChapters
+      .filter((ch) => ch.wordIndex <= readFrontier)
+      .map((ch) => ({ id: ch.id, title: ch.title }))
+  }, [activeWordIndex, effectiveStudyChapters, visiblePageEndWordIndex, words.length])
+
+  const effectiveSelectedStudyChapterId = useMemo(() => {
+    if (!selectedStudyChapterId) return null
+    return availableStudyChapters.some((ch) => ch.id === selectedStudyChapterId)
+      ? selectedStudyChapterId
+      : null
+  }, [availableStudyChapters, selectedStudyChapterId])
+
+  const studyChapterLabel = useMemo(() => {
+    if (effectiveSelectedStudyChapterId) {
+      const selected = availableStudyChapters.find(
+        (ch) => ch.id === effectiveSelectedStudyChapterId
+      )
+      if (selected) return selected.title
+    }
+    return activeChapterInfo.chapter || title
+  }, [activeChapterInfo.chapter, availableStudyChapters, effectiveSelectedStudyChapterId, title])
+
   const handleGenerateStudyQuiz = useCallback(
     (options?: { skipCache?: boolean }) => {
       const ctx = buildReadExcerptForQuiz({
@@ -1255,7 +1362,9 @@ export default function ReaderScreen() {
         visiblePageEndWordIndex,
         bookmarks,
         bookTitle: title,
-        chapter: activeChapterInfo.chapter,
+        chapter: hasRealChapters ? activeChapterInfo.chapter : null,
+        chapters: effectiveStudyChapters,
+        targetChapterId: effectiveSelectedStudyChapterId,
       })
       void studyQuiz.generateQuiz(
         {
@@ -1271,11 +1380,45 @@ export default function ReaderScreen() {
     [
       activeChapterInfo.chapter,
       bookmarks,
+      effectiveSelectedStudyChapterId,
+      effectiveStudyChapters,
+      hasRealChapters,
       studyQuiz,
       title,
       visiblePageEndWordIndex,
       words,
     ]
+  )
+
+  const handleSelectIndexChapter = useCallback(
+    (pageNum: number, wordIndex?: number) => {
+      if (typeof wordIndex === 'number' && Number.isFinite(wordIndex) && words.length > 0) {
+        const clampedWord = Math.max(0, Math.min(words.length - 1, Math.floor(wordIndex)))
+        userInteractedWithPlaybackRef.current = true
+        setAutoPausedOnImage(false)
+        controller.seekToWord(clampedWord, { preservePause: true })
+        useAudioStore.getState().setActiveWordIndex(clampedWord)
+
+        if (isSheetMode && pdfTotalPages && pdfPageRangesRef.current.length > 0) {
+          const resolvedPage = resolvePdfPageForWord(
+            pdfPageRangesRef.current,
+            clampedWord,
+            pdfTotalPages,
+            words.length
+          )
+          setCurrentPage(resolvedPage)
+        } else {
+          setCurrentPage(
+            Math.max(1, Math.min(totalPages, Math.floor(clampedWord / wordsPerPage) + 1))
+          )
+        }
+        setIndexOpen(false)
+        return
+      }
+      goToPage(pageNum)
+      setIndexOpen(false)
+    },
+    [controller, goToPage, isSheetMode, pdfTotalPages, totalPages, words.length, wordsPerPage]
   )
 
   const percentCompleted = totalPages > 0 ? Math.round((safeCurrentPage / totalPages) * 100) : 0
@@ -1621,6 +1764,7 @@ export default function ReaderScreen() {
               pdfTotalPagesRef.current = num
               setPdfTotalPages(num)
             }}
+            onOutlineExtracted={setPdfOutlineItems}
             onPagesExtracted={handlePagesExtracted}
             onImageOnlyPage={handleImageOnlyPage}
             onCreateHighlightRange={(s, e) => void handleCreateHighlightRange(s, e)}
@@ -1737,12 +1881,11 @@ export default function ReaderScreen() {
         visible={indexOpen}
         onClose={() => setIndexOpen(false)}
         items={outlineItems}
+        hasRealChapters={hasRealChapters}
         currentPage={safeCurrentPage}
+        activeWordIndex={activeWordIndex}
         totalPages={totalPages}
-        onSelectPage={(pageNum) => {
-          goToPage(pageNum)
-          setIndexOpen(false)
-        }}
+        onSelectPage={handleSelectIndexChapter}
         bookmarks={bookmarks}
         onSelectBookmark={handleSelectBookmark}
         onDeleteBookmark={handleDeleteBookmark}
@@ -1764,7 +1907,10 @@ export default function ReaderScreen() {
       <StudyModeSheet
         visible={studyModeOpen}
         onClose={() => setStudyModeBookKey(null)}
-        chapterLabel={activeChapterInfo.chapter || title}
+        chapterLabel={studyChapterLabel}
+        availableChapters={availableStudyChapters}
+        selectedChapterId={effectiveSelectedStudyChapterId}
+        onSelectChapter={setSelectedStudyChapterId}
         status={studyQuiz.status}
         questionCount={studyQuiz.questionCount}
         onSelectQuestionCount={studyQuiz.setQuestionCount}

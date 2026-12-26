@@ -154,3 +154,62 @@ test('parseRawTextToTutorData parses markdown bullets with bold labels and fallb
 
   assert.equal(parseRawTextToTutorData('   '), null)
 })
+
+test('buildReadExcerptForQuiz isolates current chapter and supports reviewing a previous read chapter without spoilers', () => {
+  const ch1Words = makeWords(
+    'CAP1_UNICO este primeiro capitulo explica fundamentos de postura e linguagem corporal no dia a dia com varios exemplos claros.'
+  )
+  const ch2Words = makeWords(
+    'CAP2_ATUAL este segundo capitulo aborda gestos com as maos, palma aberta e sinais de confianca durante apresentacoes.'
+  )
+  const ch3Words = makeWords(
+    'CAP3_SPOILER segredo futuro do terceiro capitulo que o leitor ainda nao alcancou.'
+  )
+
+  const words = [...ch1Words, ...ch2Words, ...ch3Words]
+  const ch2Start = ch1Words.length
+  const ch3Start = ch1Words.length + ch2Words.length
+
+  const chapters = [
+    { id: 'ch-1', title: '1. Postura', wordIndex: 0, endWordIndex: ch2Start - 1 },
+    { id: 'ch-2', title: '2. Mãos', wordIndex: ch2Start, endWordIndex: ch3Start - 1 },
+    { id: 'ch-3', title: '3. Futuro', wordIndex: ch3Start, endWordIndex: words.length - 1 },
+  ]
+
+  // Reading inside ch-2: should isolate ch-2 (no CAP1_UNICO and no CAP3_SPOILER)
+  const currentRes = buildReadExcerptForQuiz({
+    words,
+    activeWordIndex: ch3Start - 1,
+    visiblePageEndWordIndex: ch3Start - 1,
+    chapters,
+    bookTitle: 'Linguagem Corporal',
+  })
+  assert.equal(currentRes.chapter, '2. Mãos')
+  assert.equal(currentRes.readExcerpt.includes('CAP2_ATUAL'), true)
+  assert.equal(currentRes.readExcerpt.includes('CAP1_UNICO'), false)
+  assert.equal(currentRes.readExcerpt.includes('CAP3_SPOILER'), false)
+
+  // Explicitly reviewing already-read ch-1
+  const prevRes = buildReadExcerptForQuiz({
+    words,
+    activeWordIndex: ch3Start - 1,
+    visiblePageEndWordIndex: ch3Start - 1,
+    chapters,
+    targetChapterId: 'ch-1',
+    bookTitle: 'Linguagem Corporal',
+  })
+  assert.equal(prevRes.chapter, '1. Postura')
+  assert.equal(prevRes.readExcerpt.includes('CAP1_UNICO'), true)
+  assert.equal(prevRes.readExcerpt.includes('CAP2_ATUAL'), false)
+
+  // Requesting unread ch-3 must NOT leak spoiler words
+  const futureRes = buildReadExcerptForQuiz({
+    words,
+    activeWordIndex: ch3Start - 1,
+    visiblePageEndWordIndex: ch3Start - 1,
+    chapters,
+    targetChapterId: 'ch-3',
+    bookTitle: 'Linguagem Corporal',
+  })
+  assert.equal(futureRes.readExcerpt.includes('CAP3_SPOILER'), false)
+})

@@ -23,7 +23,7 @@ import {
   touchTargets,
   typography,
 } from '@/shared/theme/tokens'
-import type { HighlightStyle, ReadingTheme } from '@/types'
+import type { BookIndexItem, HighlightStyle, ReadingTheme } from '@/types'
 import type { ExtractedPdfPage, WordPosition } from '../pdfSync'
 import { useReaderStore, type PdfZoomPreset } from '../store'
 
@@ -58,6 +58,7 @@ export interface PdfPageCanvasProps {
   onWordLongPressForAi?: (wordIndex: number) => void
   onExtendAiSelection?: (wordIndex: number) => void
   onPageCount: (numPages: number) => void
+  onOutlineExtracted?: (items: BookIndexItem[]) => void
   onPagesExtracted: (pages: ExtractedPdfPage[], isPriority: boolean) => void
   onImageOnlyPage: (pageNumber: number, isImageOnly: boolean) => void
   onCreateHighlightRange?: (startIndex: number, endIndex: number) => void
@@ -70,6 +71,7 @@ export interface PdfPageCanvasProps {
 type BridgeMessage =
   | { type: 'ready' }
   | { type: 'pageCount'; numPages: number }
+  | { type: 'outline'; items: BookIndexItem[] }
   | { type: 'pageRendered'; pageNumber: number; isImageOnly: boolean; wordCount: number }
   | { type: 'pagesExtracted'; pages: ExtractedPdfPage[]; isPriority: boolean }
   | { type: 'wordTap'; wordIndex: number }
@@ -458,6 +460,71 @@ function buildPdfBridgeHtml(
     return compact;
   }
 
+  async function resolveDestPage(doc, dest) {
+    if (!dest) return null;
+    try {
+      let explicitDest = null;
+      if (typeof dest === 'string') {
+        explicitDest = await doc.getDestination(dest);
+      } else if (Array.isArray(dest)) {
+        explicitDest = dest;
+      }
+      if (Array.isArray(explicitDest) && explicitDest.length > 0) {
+        const ref = explicitDest[0];
+        if (typeof ref === 'number' && Number.isFinite(ref)) {
+          return Math.max(1, Math.min(doc.numPages, Math.floor(ref) + 1));
+        }
+        if (ref && typeof ref === 'object' && 'num' in ref && 'gen' in ref) {
+          const idx = await doc.getPageIndex(ref);
+          if (typeof idx === 'number' && Number.isFinite(idx)) {
+            return Math.max(1, Math.min(doc.numPages, Math.floor(idx) + 1));
+          }
+        }
+      }
+    } catch (e) {}
+    return null;
+  }
+
+  async function parseOutlineNodes(doc, rawNodes, prefix, depth) {
+    if (!Array.isArray(rawNodes) || rawNodes.length === 0 || depth > 3) return [];
+    const list = [];
+    for (let idx = 0; idx < rawNodes.length; idx++) {
+      const node = rawNodes[idx];
+      if (!node || typeof node !== 'object') continue;
+      const rawTitle = typeof node.title === 'string' ? node.title.replace(/\\s+/g, ' ').trim() : '';
+      const resolvedPage = await resolveDestPage(doc, node.dest);
+      const id = 'pdf-' + prefix + (idx + 1);
+      const children = Array.isArray(node.items) && node.items.length > 0
+        ? await parseOutlineNodes(doc, node.items, prefix + (idx + 1) + '-', depth + 1)
+        : [];
+      const pageNumber = resolvedPage || (children[0] && children[0].pageNumber) || 1;
+      if (!rawTitle && children.length === 0) continue;
+      const entry = {
+        id: id,
+        title: rawTitle || ('Página ' + pageNumber),
+        pageNumber: pageNumber
+      };
+      if (children.length > 0) {
+        entry.items = children;
+      }
+      list.push(entry);
+    }
+    return list;
+  }
+
+  async function extractOutlineInBackground() {
+    if (!pdfDoc || typeof pdfDoc.getOutline !== 'function') return;
+    try {
+      const rawOutline = await pdfDoc.getOutline();
+      if (Array.isArray(rawOutline) && rawOutline.length > 0) {
+        const items = await parseOutlineNodes(pdfDoc, rawOutline, '', 0);
+        if (items.length > 0) {
+          post({ type: 'outline', items: items });
+        }
+      }
+    } catch (e) {}
+  }
+
   async function extractAllPagesInBackground() {
     if (!pdfDoc) return;
     const total = pdfDoc.numPages;
@@ -648,6 +715,7 @@ function buildPdfBridgeHtml(
       post({ type: 'pageCount', numPages: pdfDoc.numPages });
       post({ type: 'ready' });
       await renderPage(currentPage);
+      void extractOutlineInBackground();
       void extractAllPagesInBackground();
     } catch (err) {
       statusEl.textContent = 'Erro ao carregar PDF. Alterne para Texto Corrido.';
@@ -678,6 +746,7 @@ export const PdfPageCanvas = React.memo(function PdfPageCanvas({
   onWordLongPressForAi,
   onExtendAiSelection,
   onPageCount,
+  onOutlineExtracted,
   onPagesExtracted,
   onImageOnlyPage,
   onCreateHighlightRange,
@@ -772,6 +841,11 @@ export const PdfPageCanvas = React.memo(function PdfPageCanvas({
           case 'pageCount':
             onPageCount(msg.numPages)
             break
+          case 'outline':
+            if (Array.isArray(msg.items) && msg.items.length > 0) {
+              onOutlineExtracted?.(msg.items)
+            }
+            break
           case 'pagesExtracted':
             if (Array.isArray(msg.pages) && msg.pages.length > 0) {
               onPagesExtracted(msg.pages, Boolean(msg.isPriority))
@@ -816,6 +890,7 @@ export const PdfPageCanvas = React.memo(function PdfPageCanvas({
       onExtendAiSelection,
       onFatalPdfError,
       onImageOnlyPage,
+      onOutlineExtracted,
       onPageCount,
       onPagesExtracted,
       onWordLongPressForAi,

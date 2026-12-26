@@ -29,10 +29,14 @@ export {
 } from './api'
 
 export {
+  buildOutlineFromMapChapters,
+  buildStudyChaptersFromOutline,
+  resolvePdfOutlineItems,
   generateFallbackOutline,
   extractTextAnchor,
   extractRangeAnchor,
   resolveBookmarkWordIndex,
   findActiveChapterAndSection,
+  type BuildOutlineOptions,
   type TextAnchor,
 } from './utils'

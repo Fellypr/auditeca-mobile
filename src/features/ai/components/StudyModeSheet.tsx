@@ -2,6 +2,7 @@ import React from 'react'
 import {
   ActivityIndicator,
   Pressable,
+  ScrollView,
   StyleSheet,
   Text,
   View,
@@ -39,6 +40,9 @@ export interface StudyModeSheetProps {
   visible: boolean
   onClose: () => void
   chapterLabel: string
+  availableChapters?: readonly { id: string; title: string }[]
+  selectedChapterId?: string | null
+  onSelectChapter?: (chapterId: string | null) => void
   status: StudyQuizStatus
   questionCount: StudyQuestionCount
   onSelectQuestionCount: (count: StudyQuestionCount) => void
@@ -57,6 +61,9 @@ export function StudyModeSheet({
   visible,
   onClose,
   chapterLabel,
+  availableChapters = [],
+  selectedChapterId = null,
+  onSelectChapter,
   status,
   questionCount,
   onSelectQuestionCount,
@@ -112,6 +119,74 @@ export function StudyModeSheet({
             O Tutor de IA cria perguntas personalizadas apenas sobre o trecho que você já
             ouviu ou leu — sem spoilers.
           </Text>
+
+          {/* Chapter focus selector (only already-read chapters — anti-spoiler) */}
+          {availableChapters.length > 0 && onSelectChapter ? (
+            <View style={styles.countSection}>
+              <Text style={styles.sectionLabel}>Foco da revisão</Text>
+              <ScrollView
+                horizontal
+                showsHorizontalScrollIndicator={false}
+                contentContainerStyle={styles.chapterChipRow}
+              >
+                <Pressable
+                  disabled={status === 'loading'}
+                  onPress={() => {
+                    void Haptics.selectionAsync().catch(() => {})
+                    onSelectChapter(null)
+                  }}
+                  accessibilityRole="button"
+                  accessibilityState={{ selected: selectedChapterId === null }}
+                  style={({ pressed }) => [
+                    styles.chapterChip,
+                    selectedChapterId === null && styles.countPillActive,
+                    pressed && styles.pressed,
+                  ]}
+                >
+                  <Text
+                    numberOfLines={1}
+                    style={[
+                      styles.chapterChipText,
+                      selectedChapterId === null && styles.countPillTextActive,
+                    ]}
+                  >
+                    Trecho atual
+                  </Text>
+                </Pressable>
+
+                {availableChapters.map((ch) => {
+                  const active = selectedChapterId === ch.id
+                  return (
+                    <Pressable
+                      key={ch.id}
+                      disabled={status === 'loading'}
+                      onPress={() => {
+                        void Haptics.selectionAsync().catch(() => {})
+                        onSelectChapter(ch.id)
+                      }}
+                      accessibilityRole="button"
+                      accessibilityState={{ selected: active }}
+                      style={({ pressed }) => [
+                        styles.chapterChip,
+                        active && styles.countPillActive,
+                        pressed && styles.pressed,
+                      ]}
+                    >
+                      <Text
+                        numberOfLines={1}
+                        style={[
+                          styles.chapterChipText,
+                          active && styles.countPillTextActive,
+                        ]}
+                      >
+                        {ch.title}
+                      </Text>
+                    </Pressable>
+                  )
+                })}
+              </ScrollView>
+            </View>
+          ) : null}
 
           {/* Question count selector */}
           <View style={styles.countSection}>
@@ -445,6 +520,26 @@ const styles = StyleSheet.create({
   },
   countPillTextActive: {
     color: colors.accent,
+  },
+  chapterChipRow: {
+    gap: spacing.xs,
+    paddingVertical: 2,
+  },
+  chapterChip: {
+    maxWidth: 210,
+    minHeight: 36,
+    borderRadius: radii.md,
+    backgroundColor: colors.elevated,
+    borderWidth: 1,
+    borderColor: colors.borderStrong,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: spacing.md,
+  },
+  chapterChipText: {
+    color: colors.muted,
+    fontSize: typography.sizes.xs,
+    fontWeight: '600',
   },
   errorBanner: {
     width: '100%',

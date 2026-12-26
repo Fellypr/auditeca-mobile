@@ -1,4 +1,4 @@
-import type { BookIndexItem, WordTiming } from '@/types'
+import type { BookIndexItem, BookMapChapter, PageWordRange, WordTiming } from '@/types'
 
 type WordItem = Pick<WordTiming, 'p'> & Partial<Pick<WordTiming, 'i' | 'f'>>
 
@@ -8,9 +8,184 @@ export interface TextAnchor {
   textSuffix: string
 }
 
+export interface BuildOutlineOptions {
+  /** When false (Texto Corrido), resolve page numbers purely from `wordsPerPage` instead of PDF page numbers. */
+  isSheetMode?: boolean
+}
+
 /**
- * Intelligent fallback generator when a PDF does not provide an internal TOC/outline.
- * Partitions pages into logical chapters and subsection groupings.
+ * Builds BookIndexItem entries from real chapter metadata generated in `{ words, chapters }`.
+ * Preserves exact `wordIndex` and `startTime` even when multiple chapters share the same page.
+ */
+export function buildOutlineFromMapChapters(
+  chapters: readonly BookMapChapter[],
+  pdfPageRanges?: readonly PageWordRange[],
+  wordsPerPage?: number,
+  options?: BuildOutlineOptions
+): BookIndexItem[] {
+  if (!Array.isArray(chapters) || chapters.length === 0) return []
+
+  const isSheetMode = options?.isSheetMode ?? true
+  const validRanges =
+    isSheetMode && Array.isArray(pdfPageRanges)
+      ? pdfPageRanges.filter((r) => r.startWordIndex >= 0 && r.endWordIndex >= r.startWordIndex)
+      : []
+
+  const resolvePageNumber = (chapter: BookMapChapter): number => {
+    const wordIdx = Math.max(0, Math.floor(chapter.wordIndex))
+
+    if (!isSheetMode) {
+      if (typeof wordsPerPage === 'number' && Number.isFinite(wordsPerPage) && wordsPerPage > 0) {
+        return Math.floor(wordIdx / wordsPerPage) + 1
+      }
+      return 1
+    }
+
+    if (validRanges.length > 0) {
+      const exactRange = validRanges.find(
+        (r) => wordIdx >= r.startWordIndex && wordIdx <= r.endWordIndex
+      )
+      if (exactRange) return exactRange.pageNumber
+
+      const nextRange = validRanges.find((r) => r.startWordIndex >= wordIdx)
+      if (nextRange) return nextRange.pageNumber
+
+      const lastRange = validRanges[validRanges.length - 1]
+      if (lastRange) return lastRange.pageNumber
+    }
+
+    if (typeof chapter.page === 'number' && Number.isFinite(chapter.page) && chapter.page >= 1) {
+      return Math.floor(chapter.page)
+    }
+
+    if (typeof wordsPerPage === 'number' && Number.isFinite(wordsPerPage) && wordsPerPage > 0) {
+      return Math.floor(wordIdx / wordsPerPage) + 1
+    }
+
+    return 1
+  }
+
+  return chapters.map((chapter, index) => {
+    const pageNumber = resolvePageNumber(chapter)
+    return {
+      id: chapter.id?.trim() || `map-ch-${index + 1}`,
+      title: chapter.title?.trim() || `Página ${pageNumber}`,
+      pageNumber,
+      wordIndex: chapter.wordIndex,
+      startTime: chapter.startTime,
+    }
+  })
+}
+
+/**
+ * Adapts a native PDF outline (extracted via `pdfDoc.getOutline()`) to the current reading mode,
+ * enriching each entry with its synced `wordIndex` when `pdfPageRanges` is available.
+ */
+export function resolvePdfOutlineItems(
+  rawOutline: readonly BookIndexItem[],
+  pdfPageRanges: readonly PageWordRange[],
+  wordsPerPage: number,
+  isSheetMode: boolean
+): BookIndexItem[] {
+  if (!Array.isArray(rawOutline) || rawOutline.length === 0) return []
+
+  const validRanges = Array.isArray(pdfPageRanges)
+    ? pdfPageRanges.filter((r) => r.startWordIndex >= 0 && r.endWordIndex >= r.startWordIndex)
+    : []
+
+  const findStartWordForPdfPage = (pdfPage: number): number | undefined => {
+    if (validRanges.length === 0) return undefined
+    const exact = validRanges.find((r) => r.pageNumber === pdfPage)
+    if (exact) return exact.startWordIndex
+    const next = validRanges.find((r) => r.pageNumber > pdfPage)
+    if (next) return next.startWordIndex
+    return validRanges[validRanges.length - 1]?.startWordIndex
+  }
+
+  const mapNode = (item: BookIndexItem): BookIndexItem => {
+    const pdfPage = Math.max(1, Math.floor(item.pageNumber || 1))
+    const wordIndex =
+      typeof item.wordIndex === 'number' && Number.isFinite(item.wordIndex)
+        ? Math.max(0, Math.floor(item.wordIndex))
+        : findStartWordForPdfPage(pdfPage)
+
+    const displayPage =
+      !isSheetMode &&
+      typeof wordIndex === 'number' &&
+      Number.isFinite(wordsPerPage) &&
+      wordsPerPage > 0
+        ? Math.floor(wordIndex / wordsPerPage) + 1
+        : pdfPage
+
+    const children =
+      item.items && item.items.length > 0 ? item.items.map(mapNode) : undefined
+
+    return {
+      id: item.id,
+      title: item.title?.trim() || `Página ${displayPage}`,
+      pageNumber: displayPage,
+      ...(typeof wordIndex === 'number' ? { wordIndex } : {}),
+      ...(children && children.length > 0 ? { items: children } : {}),
+    }
+  }
+
+  return rawOutline.map(mapNode)
+}
+
+/**
+ * Converts top-level outline items that carry a `wordIndex` (e.g. from a native PDF outline)
+ * into `BookMapChapter[]` ranges so Study Mode can filter by real already-read chapters.
+ */
+export function buildStudyChaptersFromOutline(
+  items: readonly BookIndexItem[],
+  totalWords: number
+): BookMapChapter[] {
+  if (!Array.isArray(items) || items.length === 0 || totalWords <= 0) return []
+
+  const maxWordIndex = Math.max(0, totalWords - 1)
+  const anchored = items
+    .filter(
+      (item): item is BookIndexItem & { wordIndex: number } =>
+        typeof item.wordIndex === 'number' &&
+        Number.isFinite(item.wordIndex) &&
+        Boolean(item.title?.trim())
+    )
+    .map((item) => ({
+      id: item.id,
+      title: item.title.trim(),
+      wordIndex: Math.max(0, Math.min(maxWordIndex, Math.floor(item.wordIndex))),
+      page: item.pageNumber,
+    }))
+    .sort((a, b) => a.wordIndex - b.wordIndex)
+
+  if (anchored.length === 0) return []
+
+  return anchored.map((ch, idx) => {
+    const next = anchored[idx + 1]
+    const endWordIndex = next
+      ? Math.max(ch.wordIndex, next.wordIndex - 1)
+      : maxWordIndex
+    return {
+      id: ch.id,
+      title: ch.title,
+      wordIndex: ch.wordIndex,
+      endWordIndex,
+      startTime: 0,
+      page: ch.page,
+      source: 'outline',
+    }
+  })
+}
+
+function formatPageRangeLabel(startPage: number, endPage: number): string {
+  return startPage === endPage
+    ? `Página ${startPage}`
+    : `Páginas ${startPage}–${endPage}`
+}
+
+/**
+ * Fallback navigation index when neither the audio word-map nor the PDF provides real chapters.
+ * Partitions the book into honest page ranges ("Páginas 1–15", etc.) instead of generic "Capítulo 01".
  */
 export function generateFallbackOutline(totalPages: number): BookIndexItem[] {
   if (totalPages <= 0) return []
@@ -23,39 +198,39 @@ export function generateFallbackOutline(totalPages: number): BookIndexItem[] {
     }))
   }
 
-  const targetChapters = Math.min(10, Math.max(4, Math.round(totalPages / 15)))
-  const pagesPerChapter = Math.max(4, Math.ceil(totalPages / targetChapters))
+  const targetRanges = Math.min(10, Math.max(4, Math.round(totalPages / 15)))
+  const pagesPerRange = Math.max(4, Math.ceil(totalPages / targetRanges))
 
   const items: BookIndexItem[] = []
-  let chapterIndex = 1
+  let rangeIndex = 1
 
-  for (let startPage = 1; startPage <= totalPages; startPage += pagesPerChapter) {
-    const endPage = Math.min(totalPages, startPage + pagesPerChapter - 1)
-    const chapterId = `ch-${chapterIndex}`
+  for (let startPage = 1; startPage <= totalPages; startPage += pagesPerRange) {
+    const endPage = Math.min(totalPages, startPage + pagesPerRange - 1)
+    const rangeId = `pages-${rangeIndex}`
 
     const subItems: BookIndexItem[] = []
-    if (endPage - startPage >= 7) {
+    if (endPage - startPage >= 11) {
       const midPage = startPage + Math.floor((endPage - startPage) / 2)
       subItems.push({
-        id: `${chapterId}-part1`,
-        title: `Parte 1 (Págs. ${startPage}–${midPage - 1})`,
+        id: `${rangeId}-a`,
+        title: formatPageRangeLabel(startPage, midPage - 1),
         pageNumber: startPage,
       })
       subItems.push({
-        id: `${chapterId}-part2`,
-        title: `Parte 2 (Págs. ${midPage}–${endPage})`,
+        id: `${rangeId}-b`,
+        title: formatPageRangeLabel(midPage, endPage),
         pageNumber: midPage,
       })
     }
 
     items.push({
-      id: chapterId,
-      title: `Capítulo ${String(chapterIndex).padStart(2, '0')}`,
+      id: rangeId,
+      title: formatPageRangeLabel(startPage, endPage),
       pageNumber: startPage,
       items: subItems.length > 0 ? subItems : undefined,
     })
 
-    chapterIndex++
+    rangeIndex++
   }
 
   return items
@@ -250,40 +425,70 @@ export function resolveBookmarkWordIndex(
 }
 
 /**
- * Identifies the active chapter and subsection title for a given 1-based pageNumber.
+ * Identifies the active chapter and subsection title using exact `wordIndex` when available
+ * (reverse scan so multiple chapters on the same page are never skipped), falling back to `pageNumber`.
  */
 export function findActiveChapterAndSection(
   outline: BookIndexItem[],
-  pageNumber: number
+  pageNumber: number,
+  activeWordIndex?: number
 ): { chapter: string | null; section: string | null } {
-  if (!outline || outline.length === 0 || !pageNumber || pageNumber <= 0) {
+  if (!outline || outline.length === 0) {
     return { chapter: null, section: null }
   }
+
+  const hasWordIndices =
+    typeof activeWordIndex === 'number' &&
+    Number.isFinite(activeWordIndex) &&
+    outline.some((it) => typeof it.wordIndex === 'number')
 
   let activeChapter: BookIndexItem | null = null
   let activeSection: BookIndexItem | null = null
 
-  for (let i = 0; i < outline.length; i++) {
-    const cur = outline[i]
-    const next = outline[i + 1]
-    const nextStart = next ? next.pageNumber : Infinity
+  if (hasWordIndices && typeof activeWordIndex === 'number') {
+    for (let i = outline.length - 1; i >= 0; i--) {
+      const cur = outline[i]
+      if (typeof cur.wordIndex === 'number' && activeWordIndex >= cur.wordIndex) {
+        activeChapter = cur
+        break
+      }
+    }
+    if (!activeChapter) {
+      activeChapter = outline[0]
+    }
+  } else {
+    if (!pageNumber || pageNumber <= 0) {
+      return { chapter: null, section: null }
+    }
+    for (let i = outline.length - 1; i >= 0; i--) {
+      if (pageNumber >= outline[i].pageNumber) {
+        activeChapter = outline[i]
+        break
+      }
+    }
+  }
 
-    if (pageNumber >= cur.pageNumber && pageNumber < nextStart) {
-      activeChapter = cur
-
-      if (cur.items && cur.items.length > 0) {
-        for (let j = 0; j < cur.items.length; j++) {
-          const sub = cur.items[j]
-          const nextSub = cur.items[j + 1]
-          const nextSubStart = nextSub ? nextSub.pageNumber : nextStart
-
-          if (pageNumber >= sub.pageNumber && pageNumber < nextSubStart) {
-            activeSection = sub
-            break
-          }
+  if (activeChapter?.items && activeChapter.items.length > 0) {
+    const subs = activeChapter.items
+    if (
+      typeof activeWordIndex === 'number' &&
+      Number.isFinite(activeWordIndex) &&
+      subs.some((s) => typeof s.wordIndex === 'number')
+    ) {
+      for (let j = subs.length - 1; j >= 0; j--) {
+        const sub = subs[j]
+        if (typeof sub.wordIndex === 'number' && activeWordIndex >= sub.wordIndex) {
+          activeSection = sub
+          break
         }
       }
-      break
+    } else if (pageNumber > 0) {
+      for (let j = subs.length - 1; j >= 0; j--) {
+        if (pageNumber >= subs[j].pageNumber) {
+          activeSection = subs[j]
+          break
+        }
+      }
     }
   }
 

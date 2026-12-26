@@ -25,9 +25,11 @@ export interface BookIndexSheetProps {
   visible: boolean
   onClose: () => void
   items: BookIndexItem[]
+  hasRealChapters?: boolean
   currentPage: number
+  activeWordIndex?: number
   totalPages: number
-  onSelectPage: (pageNumber: number) => void
+  onSelectPage: (pageNumber: number, wordIndex?: number) => void
   bookmarks?: BookmarkItem[]
   onSelectBookmark?: (bookmark: BookmarkItem) => void
   onDeleteBookmark?: (id: string) => void | Promise<void>
@@ -55,7 +57,9 @@ export function BookIndexSheet({
   visible,
   onClose,
   items,
+  hasRealChapters = true,
   currentPage,
+  activeWordIndex,
   totalPages,
   onSelectPage,
   bookmarks = [],
@@ -69,17 +73,29 @@ export function BookIndexSheet({
 
   const [toggledIds, setToggledIds] = useState<Record<string, boolean>>({})
 
+  // Reverse scan handles multiple chapters on the same page cleanly
   const activeChapterId = useMemo(() => {
-    for (let i = 0; i < items.length; i++) {
-      const cur = items[i]
-      const next = items[i + 1]
-      const nextStart = next ? next.pageNumber : totalPages + 1
-      if (currentPage >= cur.pageNumber && currentPage < nextStart) {
-        return cur.id
+    if (
+      typeof activeWordIndex === 'number' &&
+      Number.isFinite(activeWordIndex) &&
+      items.some((it) => typeof it.wordIndex === 'number')
+    ) {
+      for (let i = items.length - 1; i >= 0; i--) {
+        const cur = items[i]
+        if (typeof cur.wordIndex === 'number' && activeWordIndex >= cur.wordIndex) {
+          return cur.id
+        }
+      }
+      return items[0]?.id
+    }
+
+    for (let i = items.length - 1; i >= 0; i--) {
+      if (currentPage >= items[i].pageNumber) {
+        return items[i].id
       }
     }
     return items[0]?.id
-  }, [currentPage, items, totalPages])
+  }, [activeWordIndex, currentPage, items])
 
   const isChapterExpanded = (id: string) => {
     if (id in toggledIds) return toggledIds[id]
@@ -104,7 +120,7 @@ export function BookIndexSheet({
     if (item?.items && item.items.length > 0 && !isChapterExpanded(item.id)) {
       setToggledIds((prev) => ({ ...prev, [item.id]: true }))
     }
-    onSelectPage(pageNumber)
+    onSelectPage(pageNumber, item?.wordIndex)
     handleClose()
   }
 
@@ -120,7 +136,9 @@ export function BookIndexSheet({
       title={activeTab === 'chapters' ? 'Índice do livro' : 'Marcadores salvos'}
       subtitle={
         activeTab === 'chapters'
-          ? 'Capítulos e seções'
+          ? hasRealChapters
+            ? 'Capítulos e seções'
+            : 'Faixas de páginas'
           : `${bookmarks.length} ${bookmarks.length === 1 ? 'ponto marcado' : 'pontos marcados'}`
       }
       maxHeight="84%"
@@ -145,7 +163,7 @@ export function BookIndexSheet({
           <Text
             style={[styles.tabText, activeTab === 'chapters' && styles.tabTextActive]}
           >
-            Capítulos
+            {hasRealChapters ? 'Capítulos' : 'Páginas'}
           </Text>
         </Pressable>
 
@@ -182,25 +200,36 @@ export function BookIndexSheet({
             <Text style={styles.sectionEyebrow}>EM LEITURA</Text>
             {items.length === 0 ? (
               <View style={styles.emptyBox}>
-                <Text style={styles.emptyTitle}>Nenhum capítulo encontrado.</Text>
+                <Text style={styles.emptyTitle}>
+                  {hasRealChapters ? 'Nenhum capítulo encontrado.' : 'Nenhuma página encontrada.'}
+                </Text>
               </View>
             ) : (
-              items.map((item, index) => {
+              items.map((item) => {
                 const hasChildren = Boolean(item.items && item.items.length > 0)
                 const isExpanded = isChapterExpanded(item.id)
                 const isActive = activeChapterId === item.id
 
                 let activeChildId: string | null = null
-                if (hasChildren && item.items) {
-                  for (let c = 0; c < item.items.length; c++) {
-                    const child = item.items[c]
-                    const nextChild = item.items[c + 1]
-                    const nextChildPage = nextChild
-                      ? nextChild.pageNumber
-                      : (items[index + 1]?.pageNumber ?? totalPages + 1)
-                    if (currentPage >= child.pageNumber && currentPage < nextChildPage) {
-                      activeChildId = child.id
-                      break
+                if (isActive && hasChildren && item.items) {
+                  if (
+                    typeof activeWordIndex === 'number' &&
+                    Number.isFinite(activeWordIndex) &&
+                    item.items.some((s) => typeof s.wordIndex === 'number')
+                  ) {
+                    for (let c = item.items.length - 1; c >= 0; c--) {
+                      const child = item.items[c]
+                      if (typeof child.wordIndex === 'number' && activeWordIndex >= child.wordIndex) {
+                        activeChildId = child.id
+                        break
+                      }
+                    }
+                  } else {
+                    for (let c = item.items.length - 1; c >= 0; c--) {
+                      if (currentPage >= item.items[c].pageNumber) {
+                        activeChildId = item.items[c].id
+                        break
+                      }
                     }
                   }
                 }
@@ -270,7 +299,7 @@ export function BookIndexSheet({
                           return (
                             <Pressable
                               key={sub.id}
-                              onPress={() => handleSelectChapterPage(sub.pageNumber)}
+                              onPress={() => handleSelectChapterPage(sub.pageNumber, sub)}
                               accessibilityRole="button"
                               accessibilityLabel={`${sub.title}, página ${sub.pageNumber}`}
                               style={({ pressed }) => [
